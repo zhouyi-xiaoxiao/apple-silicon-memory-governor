@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "telemetry_valid",
+    "sample_seq",
+    "compressor_segment_pct",
+    "swap_used_gb",
+    "wired_projected_gb"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "telemetry_valid": {
+      "type": "boolean"
+    },
+    "sample_seq": {
+      "type": "integer"
+    },
+    "compressor_segment_pct": {
+      "type": "number"
+    },
+    "swap_used_gb": {
+      "type": "number"
+    },
+    "wired_projected_gb": {
+      "type": "number"
+    }
+  }
+}

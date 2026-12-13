@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+[project]
+name = "apple-silicon-memory-governor"
+version = "0.1.0"
+description = "Zero-dependency pressure governor for Apple Silicon unified memory"
+requires-python = ">=3.9"
+[project.scripts]
+asmg = "apple_silicon_memory_governor.cli:main"
+governed-run = "apple_silicon_memory_governor.runner:main"
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.apple-silicon-memory-governor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/asmg</string>
+    <string>guard</string>
+    <string>--dry-run</string>
+    <string>--interval</string>
+    <string>1.5</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LC_ALL</key>
+    <string>C</string>
+  </dict>
+</dict>
+</plist>
