@@ -1,5 +1,5 @@
 [build-system]
-requires = []
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "apple-silicon-memory-governor"
