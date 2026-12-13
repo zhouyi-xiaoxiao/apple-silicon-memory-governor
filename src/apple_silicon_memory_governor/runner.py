@@ -82,10 +82,11 @@ def run_command(command: list[str], need_gb: float, cfg: GovernorConfig,
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except OSError:
                     pass
-        try:
-            lease.unlink()
-        except OSError:
-            pass
+        for leftover in (lease, lease.with_suffix(lease.suffix + ".lock")):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
 
 
 def main(argv: Optional[list[str]] = None) -> int:

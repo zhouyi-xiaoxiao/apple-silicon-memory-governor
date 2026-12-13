@@ -1,14 +1,35 @@
-"""Fault-isolated process discovery and signalling."""
+"""Fault-isolated process discovery and signalling.
+
+Safety rules enforced here:
+
+* A pause record is durably written *before* ``SIGSTOP`` is sent. If the
+  write fails, no signal is sent.
+* A record is only ever removed once the process was resumed, is gone, or
+  its PID now belongs to a different process.
+* Process identity is the full ``lstart`` timestamp (five whitespace
+  separated tokens under ``LC_ALL=C``), compared whitespace-normalised.
+"""
 from __future__ import annotations
 
 import os
 import signal
 import subprocess
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .config import GovernorConfig
-from .state import load_paused_state, save_paused_state
+from .policy import evaluate_zone
+from .state import load_paused_state, read_active_leases, save_paused_state
+
+#: ``ps -o lstart=`` always prints five tokens under ``LC_ALL=C``,
+#: for example ``Sun Dec 13 01:27:04 2026`` (day of month may be padded).
+LSTART_TOKENS = 5
+_PS_COLUMNS = "pid=,ppid=,pgid=,uid=,state=,rss=,etime=,lstart=,comm="
+_PS_LEADING_FIELDS = 7  # pid ppid pgid uid state rss etime
+
+RESUMED = "resumed"
+GONE = "gone"
+RETRY = "retry"
 
 
 def _ps(args: list[str]) -> bytes:
@@ -21,151 +42,265 @@ def _ps(args: list[str]) -> bytes:
         return b""
 
 
+def normalize_lstart(value: Any) -> str:
+    """Collapse whitespace so ``Dec  6`` and ``Dec 6`` compare equal."""
+    return " ".join(str(value or "").split())
+
+
 def pid_alive(pid: int) -> bool:
-    """Return whether a PID exists."""
+    """Return whether a PID exists (a PID we may not signal still exists)."""
     if pid <= 0:
         return False
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
     except OSError:
         return False
 
 
+def _has_exited(pid: int) -> bool:
+    """True once the process is gone or is only an unreaped zombie."""
+    if not pid_alive(pid):
+        return True
+    state = _ps(["-p", str(pid), "-o", "state="]).decode("utf-8", "replace").strip()
+    return state.startswith("Z")
+
+
 def verified_lstart(pid: int, expected: str) -> Optional[bool]:
-    """Verify process identity, using stopped-state fallback for empty expected."""
-    if not expected:
-        state_raw = _ps(["-p", str(pid), "-o", "state="])
-        state = state_raw.decode("utf-8", "replace").strip()
-        if state:
-            return state.startswith("T")
-    raw = _ps(["-p", str(pid), "-o", "lstart="])
-    state = raw.decode("utf-8", "replace").strip()
-    if not state:
+    """Tri-state identity check.
+
+    ``True``: the PID is the process we recorded. ``False``: the process is
+    gone or the PID was reused. ``None``: ``ps`` gave no answer (transient).
+    Legacy records without a start time fall back to "is it stopped?".
+    """
+    if not pid_alive(pid):
+        return False
+    wanted = normalize_lstart(expected)
+    if not wanted:
+        state = _ps(["-p", str(pid), "-o", "state="]).decode("utf-8", "replace").strip()
+        if not state:
+            return None
+        return state.startswith("T")
+    current = normalize_lstart(_ps(["-p", str(pid), "-o", "lstart="]).decode("utf-8", "replace"))
+    if not current:
         return None
-    return state == expected.strip()
+    wanted_tokens = wanted.split()
+    if len(wanted_tokens) < LSTART_TOKENS:
+        # Record written by 0.1.0, which truncated lstart to its first token.
+        # Accept a prefix match so those workers can still be resumed.
+        return current.split()[:len(wanted_tokens)] == wanted_tokens
+    return current == wanted
+
+
+def parse_process_line(line: str) -> Optional[dict[str, Any]]:
+    """Parse one ``ps -o pid=,ppid=,pgid=,uid=,state=,rss=,etime=,lstart=,comm=`` row.
+
+    ``lstart`` spans five tokens and ``comm`` may itself contain spaces, so
+    the row is split into the seven leading fields, five ``lstart`` tokens,
+    and the untouched remainder.
+    """
+    parts = line.strip().split(None, _PS_LEADING_FIELDS + LSTART_TOKENS)
+    if len(parts) < _PS_LEADING_FIELDS + LSTART_TOKENS + 1:
+        return None
+    try:
+        return {
+            "pid": int(parts[0]), "ppid": int(parts[1]), "pgid": int(parts[2]),
+            "uid": int(parts[3]), "state": parts[4],
+            "is_stopped": parts[4].startswith("T"),
+            "rss_gb": int(parts[5]) / 1024 ** 2, "elapsed": parts[6],
+            "start_time": " ".join(parts[_PS_LEADING_FIELDS:_PS_LEADING_FIELDS + LSTART_TOKENS]),
+            "comm": parts[_PS_LEADING_FIELDS + LSTART_TOKENS].strip(),
+        }
+    except ValueError:
+        return None
 
 
 def _process_rows() -> list[dict[str, Any]]:
-    """Read ps with a delimiter-safe command and arguments."""
-    raw = _ps(["-axo", "pid=,ppid=,pgid=,rss=,etime=,lstart=,comm="])
+    """Snapshot the process table."""
+    raw = _ps(["-axo", _PS_COLUMNS])
     rows = []
     for line in raw.decode("utf-8", "replace").splitlines():
-        parts = line.strip().split(None, 6)
-        if len(parts) < 7:
-            continue
-        try:
-            rows.append({"pid": int(parts[0]), "ppid": int(parts[1]), "pgid": int(parts[2]),
-                         "rss_gb": int(parts[3]) / 1024 ** 2, "elapsed": parts[4],
-                         "start_time": parts[5], "comm": parts[6]})
-        except ValueError:
-            continue
+        row = parse_process_line(line)
+        if row is not None:
+            rows.append(row)
     return rows
 
 
 def is_protected(pid: int, cfg: GovernorConfig) -> bool:
     """Fail safe when ps is empty and protect configured names/arguments."""
-    raw = _ps(["-p", str(pid), "-o", "comm=,args="])
-    decoded = raw.decode("utf-8", "replace").strip()
-    if not decoded:
+    comm = _ps(["-p", str(pid), "-o", "comm="]).decode("utf-8", "replace").strip()
+    if not comm:
         return True
-    lower = decoded.lower()
-    basename = os.path.basename(decoded.split()[0]).lower()
-    return basename in {item.lower() for item in cfg.protected_basenames} or any(
-        item.lower() in lower for item in cfg.protected_arg_substrings
-    )
+    if os.path.basename(comm).lower() in {item.lower() for item in cfg.protected_basenames}:
+        return True
+    args = _ps(["-p", str(pid), "-o", "args="]).decode("utf-8", "replace").strip().lower()
+    haystack = args or comm.lower()
+    return any(item.lower() in haystack for item in cfg.protected_arg_substrings)
 
 
 def is_safe_group(pid: int, pgid: int, cfg: GovernorConfig) -> bool:
-    """Inspect every group member, including a singleton group."""
-    rows = _process_rows()
-    members = [row for row in rows if row["pgid"] == pgid]
-    if not members:
+    """A group may be signalled only if every member is unprotected."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return False
+    members = [row for row in _process_rows() if row["pgid"] == pgid]
+    if not members or pid not in {row["pid"] for row in members}:
         return False
     return all(not is_protected(int(row["pid"]), cfg) for row in members)
 
 
-def find_batch_workers(cfg: GovernorConfig) -> list[dict[str, Any]]:
-    """Rank live lease workers first, then memory-heavy process groups."""
-    rows = _process_rows()
-    candidates = [row for row in rows if row["rss_gb"] >= 4.0 and
-                  row["pid"] != os.getpid() and not is_protected(row["pid"], cfg)]
-    candidates.sort(key=lambda row: (-row["rss_gb"], row["pid"]))
+def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
+                       include_stopped: bool = False) -> list[dict[str, Any]]:
+    """Rank live lease workers first, then memory-heavy processes."""
+    skip = {int(pid) for pid in exclude} | {1, os.getpid(), os.getppid()}
+    lease_pids = set()
+    for lease in read_active_leases(cfg).get("leases", []):
+        try:
+            lease_pids.add(int(lease["pid"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    uid = os.getuid()
+    candidates = []
+    for row in _process_rows():
+        pid = row["pid"]
+        if pid in skip or row["uid"] != uid:
+            continue
+        if row["is_stopped"] and not include_stopped:
+            continue
+        leased = pid in lease_pids
+        if not leased and row["rss_gb"] < cfg.min_worker_rss_gb:
+            continue
+        if is_protected(pid, cfg):
+            continue
+        candidates.append({**row, "leased": leased})
+    candidates.sort(key=lambda row: (0 if row["leased"] else 1, -row["rss_gb"], row["pid"]))
     return candidates
 
 
 def pause_worker(worker: dict[str, Any], cfg: GovernorConfig,
+                 paused: Optional[dict[int, dict[str, Any]]] = None,
                  reason: str = "pressure") -> Optional[dict[str, Any]]:
-    """Stop a process group after safety and identity checks."""
+    """Write the pause record, then stop the process (group if safe).
+
+    Returns the record on success and ``None`` when nothing was stopped.
+    ``paused`` is the caller's in-memory state and is updated in place.
+    """
+    state = paused if paused is not None else load_paused_state(cfg)
     pid, pgid = int(worker["pid"]), int(worker.get("pgid", worker["pid"]))
-    if is_protected(pid, cfg) or not is_safe_group(pid, pgid, cfg):
+    start_time = normalize_lstart(worker.get("start_time", ""))
+    if not start_time or verified_lstart(pid, start_time) is not True:
+        return None
+    if is_protected(pid, cfg):
+        return None
+    group = is_safe_group(pid, pgid, cfg)
+    record = {"pid": pid, "pgid": pgid, "start_time": start_time,
+              "paused_at": time.time(), "reason": reason, "group_stopped": group}
+    if not save_paused_state(cfg, {**state, pid: record}):
         return None
     try:
-        os.killpg(pgid, signal.SIGSTOP)
-    except OSError:
-        return None
-    return {"pid": pid, "pgid": pgid, "start_time": worker.get("start_time", ""),
-            "paused_at": time.time(), "reason": reason, "group_stopped": True}
-
-
-def resume_one(pid: int, record: dict[str, Any], cfg: GovernorConfig) -> bool:
-    """Resume the whole group when the persisted record says it was stopped."""
-    if verified_lstart(pid, str(record.get("start_time", ""))) is False:
-        return False
-    target = int(record.get("pgid", pid)) if record.get("group_stopped") else pid
-    try:
-        if record.get("group_stopped"):
-            os.killpg(target, signal.SIGCONT)
+        if group:
+            os.killpg(pgid, signal.SIGSTOP)
         else:
-            os.kill(pid, signal.SIGCONT)
-        return True
+            os.kill(pid, signal.SIGSTOP)
     except OSError:
-        return False
+        save_paused_state(cfg, state)
+        return None
+    state[pid] = record
+    return record
+
+
+def resume_one(pid: int, record: dict[str, Any], cfg: GovernorConfig,
+               fail_open: bool = False) -> str:
+    """Send ``SIGCONT`` to a recorded worker.
+
+    Returns ``RESUMED``, ``GONE`` (dead or PID reused: drop the record, no
+    signal sent) or ``RETRY`` (keep the record and try again next tick).
+    With ``fail_open`` an unknown identity is still resumed, because a stray
+    ``SIGCONT`` is harmless while a stranded ``SIGSTOP`` is not.
+    """
+    identity = verified_lstart(pid, str(record.get("start_time", "")))
+    if identity is False:
+        return GONE
+    if identity is None and not fail_open:
+        return RETRY
+    try:
+        pgid = int(record.get("pgid", 0) or 0)
+    except (TypeError, ValueError):
+        pgid = 0
+    grouped = bool(record.get("group_stopped")) and pgid > 1 and pgid != os.getpgrp()
+    if grouped:
+        try:
+            os.killpg(pgid, signal.SIGCONT)
+            return RESUMED
+        except OSError:
+            pass  # fall through to the single process
+    try:
+        os.kill(pid, signal.SIGCONT)
+        return RESUMED
+    except ProcessLookupError:
+        return GONE
+    except OSError:
+        return RETRY
 
 
 def terminate_worker(worker: dict[str, Any], cfg: GovernorConfig,
                      reason: str = "red-pressure") -> bool:
-    """Escalate SIGCONT, SIGTERM, then SIGKILL with a ten-second poll."""
+    """Escalate SIGCONT, SIGTERM, then SIGKILL after a bounded grace period."""
     pid, pgid = int(worker["pid"]), int(worker.get("pgid", worker["pid"]))
-    if is_protected(pid, cfg) or not is_safe_group(pid, pgid, cfg):
+    if is_protected(pid, cfg):
         return False
+    group = is_safe_group(pid, pgid, cfg)
+
+    def send(signum: int) -> None:
+        if group:
+            os.killpg(pgid, signum)
+        else:
+            os.kill(pid, signum)
+
     try:
-        os.killpg(pgid, signal.SIGCONT)
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        return False
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        time.sleep(0.2)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
+        send(signal.SIGCONT)
+        send(signal.SIGTERM)
+    except ProcessLookupError:
         return True
     except OSError:
         return False
+    deadline = time.monotonic() + max(0.0, cfg.term_grace_sec)
+    while time.monotonic() < deadline:
+        if _has_exited(pid):
+            return True
+        time.sleep(0.1)
+    try:
+        send(signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return _has_exited(pid)
 
 
-def resume_all_paused(cfg: GovernorConfig) -> int:
-    """Resume all persisted workers and write back only remaining records."""
-    paused = load_paused_state(cfg)
-    remaining = {}
+def resume_all_paused(cfg: GovernorConfig,
+                      paused: Optional[dict[int, dict[str, Any]]] = None,
+                      fail_open: bool = True) -> int:
+    """Resume every recorded worker; keep only records that need a retry."""
+    state = paused if paused is not None else load_paused_state(cfg)
     count = 0
-    for pid, record in paused.items():
-        if resume_one(pid, record, cfg):
+    for pid, record in list(state.items()):
+        outcome = resume_one(int(pid), record, cfg, fail_open=fail_open)
+        if outcome == RESUMED:
             count += 1
-        else:
-            remaining[pid] = record
-    save_paused_state(cfg, remaining)
+        if outcome != RETRY:
+            state.pop(pid, None)
+    save_paused_state(cfg, state)
     return count
 
 
 def recover_stopped_workers(cfg: GovernorConfig) -> int:
-    """Alias used during startup recovery."""
-    return resume_all_paused(cfg)
+    """Startup reconciliation: resume whatever a previous guard left stopped."""
+    return resume_all_paused(cfg, fail_open=True)
 
 
-def install_fail_open_handlers(cleanup: Callable[[], None]) -> None:
+def install_fail_open_handlers(cleanup: Callable[[], Any]) -> None:
     """Install handlers that always attempt cleanup before exiting."""
     def handler(signum: int, _frame: Any) -> None:
         try:
@@ -173,37 +308,111 @@ def install_fail_open_handlers(cleanup: Callable[[], None]) -> None:
         finally:
             raise SystemExit(128 + signum)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(sig, handler)
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            pass
+
+
+def _paused_at(record: dict[str, Any]) -> float:
+    try:
+        return float(record.get("paused_at", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any,
+                   state: dict[int, dict[str, Any]], dry_run: bool,
+                   wall_now: float) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    zone_now = evaluate_zone(metrics, cfg) if metrics.get("telemetry_valid") else "BLACKOUT"
+    resumed: list[int] = []
+
+    # Bounded pause: runs even during a telemetry blackout. Under RED the
+    # worker stays stopped and becomes the preferred kill candidate instead.
+    for pid, record in sorted(state.items(), key=lambda item: _paused_at(item[1])):
+        if wall_now - _paused_at(record) < cfg.max_pause_sec:
+            continue
+        if zone_now == "RED_KILL":
+            record["preferred_kill"] = True
+            continue
+        if dry_run:
+            continue
+        outcome = resume_one(pid, record, cfg)
+        if outcome == RESUMED:
+            resumed.append(pid)
+            controller.note_resume()
+        if outcome != RETRY:
+            state.pop(pid, None)
+            save_paused_state(cfg, state)
+
+    decision = controller.step(metrics, cfg, paused_count=len(state))
+    result.update(decision)
+
+    if decision.get("kill"):
+        workers = find_batch_workers(cfg, include_stopped=True)
+        workers.sort(key=lambda row: 0 if state.get(row["pid"], {}).get("preferred_kill") else 1)
+        if workers:
+            victim = workers[0]
+            if dry_run:
+                result["would_kill_pid"] = victim["pid"]
+                controller.note_kill()
+            elif terminate_worker(victim, cfg):
+                result["killed_pid"] = victim["pid"]
+                controller.note_kill()
+                if state.pop(victim["pid"], None) is not None:
+                    save_paused_state(cfg, state)
+    elif decision.get("pause"):
+        workers = find_batch_workers(cfg, exclude=state.keys())
+        if workers:
+            victim = workers[0]
+            seg = float(metrics.get("compressor_segment_pct", 0.0))
+            swap = float(metrics.get("swap_used_gb", 0.0))
+            if dry_run:
+                result["would_pause_pid"] = victim["pid"]
+                controller.note_pause(seg=seg, swap=swap)
+            elif pause_worker(victim, cfg, state) is not None:
+                result["paused_pid"] = victim["pid"]
+                controller.note_pause(seg=seg, swap=swap)
+
+    if decision.get("resume") and state and not dry_run:
+        # One worker per tick, oldest pause first, so pressure can be re-read
+        # before the next one is released.
+        pid, record = sorted(state.items(), key=lambda item: _paused_at(item[1]))[0]
+        outcome = resume_one(pid, record, cfg)
+        if outcome == RESUMED:
+            resumed.append(pid)
+            controller.note_resume()
+        if outcome != RETRY:
+            state.pop(pid, None)
+            save_paused_state(cfg, state)
+
+    result["resumed_pids"] = resumed
+    result["resumed"] = len(resumed)
+    result["paused_pids"] = sorted(state)
+    return result
 
 
 def guard_step(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any,
                paused: Optional[dict[int, dict[str, Any]]] = None,
-               dry_run: bool = True) -> dict[str, Any]:
-    """Execute one fault-isolated guard step, with optional real signals."""
+               dry_run: bool = True, now: Optional[float] = None) -> dict[str, Any]:
+    """Execute one fault-isolated guard step, with optional real signals.
+
+    ``paused`` is the live in-memory pause state (mutated in place). Five
+    consecutive failing steps mark the guard degraded and resume everything.
+    """
     state = paused if paused is not None else load_paused_state(cfg)
+    wall_now = time.time() if now is None else now
     try:
-        decision = controller.step(metrics, cfg)
-    except Exception:
+        result = _guard_actions(cfg, metrics, controller, state, dry_run, wall_now)
+    except Exception as exc:  # fail open: a broken guard must not strand workers
         controller.errors += 1
         controller.guard_degraded = controller.errors >= 5
-        return {"error": True, "guard_degraded": controller.guard_degraded}
-    result = dict(decision)
-    workers = find_batch_workers(cfg) if decision.get("pause") or decision.get("kill") else []
-    if decision.get("pause") and workers:
-        worker = workers[0]
-        if not dry_run:
-            record = pause_worker(worker, cfg)
-            if record:
-                state[int(worker["pid"])] = record
-                save_paused_state(cfg, state)
-        result["paused_pid"] = worker["pid"]
-        controller.note_pause()
-    if decision.get("kill") and workers:
-        worker = workers[0]
-        if not dry_run:
-            terminate_worker(worker, cfg)
-        result["killed_pid"] = worker["pid"]
-        controller.note_kill()
-    if decision.get("resume"):
-        result["resumed"] = resume_all_paused(cfg) if not dry_run else 0
+        result = {"error": True, "error_type": type(exc).__name__,
+                  "guard_degraded": controller.guard_degraded}
+        if controller.guard_degraded and not dry_run:
+            result["resumed"] = resume_all_paused(cfg, state, fail_open=True)
+        return result
+    controller.errors = 0
+    controller.guard_degraded = False
     return result

@@ -49,6 +49,8 @@ class GovernorConfig:
     kill_cooldown_sec: float = 20.0
     resume_cooldown_sec: float = 5.0
     pause_cooldown_sec: float = 10.0
+    term_grace_sec: float = 3.0
+    min_worker_rss_gb: float = 4.0
     pause_climb_seg_delta: float = 1.2
     pause_climb_swap_delta: float = 1.5
     pause_swapfiles: int = 64

@@ -22,17 +22,17 @@ class SignalTests(unittest.TestCase):
     def test_empty_ps_protects(self, _):
         self.assertTrue(is_protected(2, self.cfg))
 
-    @patch('apple_silicon_memory_governor.signals._ps', return_value=b'/bin/bash bash')
+    @patch('apple_silicon_memory_governor.signals._ps', return_value=b'/bin/bash\n')
     def test_basename_protected(self, _):
         self.assertTrue(is_protected(2, self.cfg))
 
     @patch('apple_silicon_memory_governor.signals._ps', side_effect=[b'T', b''])
     def test_stopped_fallback(self, _):
-        self.assertTrue(verified_lstart(2, ''))
+        self.assertTrue(verified_lstart(os.getpid(), ''))
 
     @patch('apple_silicon_memory_governor.signals._ps', return_value=b'')
     def test_missing_identity_unknown(self, _):
-        self.assertIsNone(verified_lstart(2, 'x'))
+        self.assertIsNone(verified_lstart(os.getpid(), 'x'))
 
     def test_state_dir(self):
         self.assertIsInstance(self.cfg.path('x'), Path)

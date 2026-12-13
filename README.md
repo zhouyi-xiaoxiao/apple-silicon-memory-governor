@@ -28,15 +28,26 @@ flowchart LR
 
 ```sh
 PYTHONPATH=src python -m apple_silicon_memory_governor.cli status --json
-PYTHONPATH=src python -m apple_silicon_memory_governor.cli guard --iterations 2 --interval 1.5
+PYTHONPATH=src python -m apple_silicon_memory_governor.cli guard --iterations 5 --interval 1.5
+PYTHONPATH=src python -m apple_silicon_memory_governor.cli guard --apply          # runs until signalled
+PYTHONPATH=src python -m apple_silicon_memory_governor.cli resume-all
 PYTHONPATH=src python -m apple_silicon_memory_governor.runner --need-gb 4 -- python -c 'print("ok")'
 ```
 
-Guard defaults to dry-run. `--apply` is required for signals. Wired and Metal pressure produces advisory yellow state and eviction requests. Compressor and swap pressure alone drive pause or kill zones. Low disk is advisory.
+Guard defaults to dry-run and reports `would_pause_pid` / `would_kill_pid`. `--apply` is required for signals. Without `--iterations` the guard runs until it receives a signal; pause decisions need three consecutive samples, so a bounded run shorter than three samples never acts. Wired and Metal pressure produces advisory yellow state and eviction requests. Compressor and swap pressure alone drive pause or kill zones. Low disk is advisory.
+
+> **Upgrade from 0.1.0.** In 0.1.0, `guard --apply` could `SIGSTOP` a worker and never `SIGCONT` it: the process start time was parsed incorrectly, so the identity check before resume always failed. 0.1.1 fixes this and can still resume workers recorded by 0.1.0. If you ran 0.1.0 with `--apply`, upgrade and run `asmg resume-all` once.
 
 ## Safety model
 
-Three-sample debounce, pause cooldown, climb checks, resume hysteresis, identity-checked `lstart`, protected basenames and arguments, group-wide safety scans, bounded termination escalation, atomic write-ahead state, and fail-open telemetry blackout handling are built into the library.
+- **Debounce without a climb requirement.** Three consecutive samples at or above the pause watermark pause one worker, including when pressure is steady. A further worker is paused only after the cooldown and only if pressure has climbed since the previous pause.
+- **Write-ahead pause state.** The pause record (`pid`, `pgid`, full `lstart`, timestamp) is written with flock + temp file + `fsync` + rename before `SIGSTOP` is sent. If the write fails, nothing is stopped. If the signal fails, the record is rolled back.
+- **Identity-checked resume.** A worker is resumed only if its `lstart` still matches. A dead or reused PID is dropped from the state and never signalled.
+- **Always resumes.** One worker is resumed per tick once pressure has stayed below the resume watermark for three samples. No worker stays stopped longer than `max_pause_sec` (180 s) unless pressure is in the kill zone. In `--apply` mode the guard resumes everything on `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, normal exit, an unhandled error, five consecutive failed steps, and at the next startup.
+- **Protected processes.** Shells, terminals, ssh, and configured names or argument substrings are never signalled; a process group is signalled as a group only when every member is unprotected, otherwise only the single worker is.
+- **Bounded termination.** In the kill zone one worker gets `SIGTERM`, then `SIGKILL` after `term_grace_sec`.
+
+A guard killed with `SIGKILL`, or a power loss, cannot run its exit handler. Run it under a supervisor that restarts it (see `examples/launchagent.plist.example`); the restarted guard resumes what the previous one left stopped. `asmg resume-all` does the same by hand.
 
 ## Limitations
 

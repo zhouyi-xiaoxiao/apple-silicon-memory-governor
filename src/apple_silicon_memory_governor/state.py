@@ -1,6 +1,7 @@
 """Durable state, leases, history, and crash-safe publication."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
@@ -11,27 +12,44 @@ from typing import Any, Optional
 from .config import GovernorConfig
 
 
-def atomic_write_json(path: Path, data: Any, lock_path: Optional[Path] = None) -> bool:
-    """Atomically publish JSON with a bounded advisory lock."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = Path(lock_path or path.with_suffix(path.suffix + ".lock"))
-    deadline = time.monotonic() + 2.0
-    fd: Optional[int] = None
-    while time.monotonic() < deadline:
-        try:
-            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            break
-        except FileExistsError:
-            time.sleep(0.02)
-        except OSError:
-            break
+def _fsync_directory(directory: Path) -> None:
     try:
-        if fd is None and lock_file.exists():
-            return False
-        if fd is not None:
-            os.close(fd)
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write_json(path: Path, data: Any, lock_path: Optional[Path] = None,
+                      lock_timeout: float = 2.0) -> bool:
+    """Atomically publish JSON: flock, temp file, fsync, rename, fsync dir.
+
+    The advisory lock is a kernel ``flock`` on a sidecar file, so a writer
+    that crashes can never leave a stale lock behind. Returns ``False`` (and
+    leaves the previous file untouched) on any failure.
+    """
+    path = Path(path)
+    lock_file = Path(lock_path or path.with_suffix(path.suffix + ".lock"))
+    temporary: Optional[Path] = None
+    lock_fd: Optional[int] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(data, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + max(0.0, lock_timeout)
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.",
                                          suffix=f".{os.getpid()}.tmp", delete=False) as handle:
             temporary = Path(handle.name)
@@ -39,18 +57,23 @@ def atomic_write_json(path: Path, data: Any, lock_path: Optional[Path] = None) -
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        temporary = None
+        _fsync_directory(path.parent)
         return True
     except (OSError, TypeError, ValueError):
-        try:
-            temporary.unlink()
-        except (UnboundLocalError, OSError):
-            pass
         return False
     finally:
-        try:
-            lock_file.unlink()
-        except OSError:
-            pass
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
 
 
 def publish_live_memory(telemetry: dict[str, Any], cfg: GovernorConfig,
@@ -71,14 +94,21 @@ def _read_json(path: Path) -> Any:
 
 
 def load_paused_state(cfg: GovernorConfig, recover_on_corrupt: bool = False) -> dict[int, dict[str, Any]]:
-    """Load pause records and upgrade legacy PID-to-timestamp mappings."""
+    """Load pause records and upgrade legacy PID-to-timestamp mappings.
+
+    A corrupt file is moved aside (never deleted) so it can be inspected and
+    so the next write starts clean. ``recover_on_corrupt`` is accepted for
+    backwards compatibility and has no effect.
+    """
     path = cfg.path("paused_state.json")
     if not path.exists():
         return {}
     loaded = _read_json(path)
     if not isinstance(loaded, dict):
-        if recover_on_corrupt:
-            return {}
+        try:
+            os.replace(path, path.with_name(f"{path.name}.corrupt-{int(time.time())}"))
+        except OSError:
+            pass
         return {}
     result: dict[int, dict[str, Any]] = {}
     for key, value in loaded.items():
@@ -99,7 +129,14 @@ def load_paused_state(cfg: GovernorConfig, recover_on_corrupt: bool = False) -> 
 
 def save_paused_state(cfg: GovernorConfig, paused: dict[int, dict[str, Any]]) -> bool:
     """Persist only structurally valid pause records."""
-    clean = {str(int(pid)): rec for pid, rec in paused.items() if isinstance(rec, dict)}
+    clean = {}
+    for pid, record in paused.items():
+        try:
+            key = str(int(pid))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(record, dict):
+            clean[key] = record
     return atomic_write_json(cfg.path("paused_state.json"), clean)
 
 

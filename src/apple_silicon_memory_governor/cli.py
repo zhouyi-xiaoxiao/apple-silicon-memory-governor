@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import time
 from typing import Optional
@@ -10,12 +11,52 @@ from .config import GovernorConfig
 from .jetsam import scan_new_system_panics_or_jetsams
 from .policy import GuardController, evaluate_zone
 from .probes import read_vm_telemetry
-from .signals import guard_step, resume_all_paused
-from .state import append_history, load_autotune, publish_live_memory
+from .signals import guard_step, install_fail_open_handlers, resume_all_paused
+from .state import append_history, load_autotune, load_paused_state, publish_live_memory
 
 
 def _config(args: argparse.Namespace) -> GovernorConfig:
     return GovernorConfig(state_dir=args.state_dir) if args.state_dir else GovernorConfig()
+
+
+def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
+              iterations: int = 0) -> int:
+    """Run the guard loop.
+
+    ``iterations <= 0`` runs until a signal arrives. In ``apply`` mode every
+    exit path (normal return, exception, SIGTERM/SIGINT/SIGHUP/SIGQUIT,
+    interpreter exit) resumes all paused workers, and anything a previous
+    guard left stopped is resumed before the first sample.
+    """
+    controller = GuardController()
+    paused = load_paused_state(cfg) if apply else {}
+
+    def release() -> int:
+        return resume_all_paused(cfg, paused, fail_open=True)
+
+    if apply:
+        install_fail_open_handlers(release)
+        atexit.register(release)
+        if paused:
+            print(json.dumps({"startup_reconcile_resumed": release()}), flush=True)
+    sequence = 0
+    try:
+        while iterations <= 0 or sequence < iterations:
+            sequence += 1
+            metrics = read_vm_telemetry(0.0, cfg=cfg)
+            metrics["sample_seq"] = sequence
+            metrics["pressure_zone"] = evaluate_zone(metrics, cfg)
+            publish_live_memory(metrics, cfg, {"paused_pids": sorted(paused)})
+            append_history(cfg, metrics)
+            print(json.dumps(guard_step(cfg, metrics, controller, paused=paused,
+                                        dry_run=not apply)), flush=True)
+            if iterations <= 0 or sequence < iterations:
+                time.sleep(max(0.05, interval))
+    finally:
+        if apply:
+            release()
+            atexit.unregister(release)
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -28,10 +69,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     admit.add_argument("--need-gb", type=float, required=True)
     admit.add_argument("--state-dir")
     guard = sub.add_parser("guard")
-    guard.add_argument("--apply", action="store_true")
-    guard.add_argument("--dry-run", action="store_true")
+    mode = guard.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true",
+                      help="send real signals (default is dry-run)")
+    mode.add_argument("--dry-run", action="store_true",
+                      help="only report what would be done (default)")
     guard.add_argument("--interval", type=float, default=1.5)
-    guard.add_argument("--iterations", type=int, default=0)
+    guard.add_argument("--iterations", type=int, default=0,
+                       help="number of samples; 0 (default) runs until signalled")
     guard.add_argument("--state-dir")
     audit = sub.add_parser("audit")
     audit.add_argument("--state-dir")
@@ -51,18 +96,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(metrics, sort_keys=True))
         return 0 if metrics["admitted"] else 1
     if args.action == "guard":
-        controller = GuardController()
-        iterations = args.iterations or 1
-        for sequence in range(iterations):
-            metrics = read_vm_telemetry(0.0, cfg=cfg)
-            metrics["sample_seq"] = sequence + 1
-            metrics["pressure_zone"] = evaluate_zone(metrics, cfg)
-            publish_live_memory(metrics, cfg)
-            append_history(cfg, metrics)
-            print(json.dumps(guard_step(cfg, metrics, controller, dry_run=not args.apply)))
-            if sequence + 1 < iterations:
-                time.sleep(args.interval)
-        return 0
+        return run_guard(cfg, apply=args.apply, interval=args.interval,
+                         iterations=args.iterations)
     if args.action == "resume-all":
         print(json.dumps({"resumed": resume_all_paused(cfg)}))
         return 0
