@@ -6,7 +6,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 
 ### Upgrading from 0.1.1
 
-- **128 GB Macs:** the guard decides to pause, resume and kill at the same points as before. A test replays samples through a frozen copy of the 0.1.1 rules to hold this. An exception is a disk too full to hold 70 GB of swap, where the lines are now lower and the rules for smaller Macs apply. Which process is picked has changed in the cases listed under Fixed.
+- **128 GB Macs:** the guard decides to pause, resume and kill at the same points as before. A test replays samples through a frozen copy of the 0.1.1 rules to hold this. The exception is a disk with little room: when swap in use plus free space is below about 78 GB, the lines are lower and the rules for smaller Macs apply. Which process is picked has changed in the cases listed under Fixed.
 - **Smaller Macs:** the guard now acts. In 0.1.1 it waited for 62 GB of swap, which these machines do not reach. Run it without `--apply` first and look at what it would do.
 - **`governed-run` can refuse.** It exits with 75 and does not start the command if there is no room within 30 minutes. 0.1.1 always started it in the end. `--on-timeout run` restores that.
 - **`asmg admit`** answers no for jobs that do not fit, whenever a pause line is reached, and while the kernel reports `CRITICAL`; 0.1.1 answered no only in the kill zone. Its output is now the decision (`admitted`, `reason`, `projected_gb`, ...) instead of the whole telemetry sample; use `asmg status --json` for that.
@@ -20,7 +20,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 
 - Default lines derived from physical memory and available swap space, with a table and reasons in `docs/THRESHOLDS.md`. Every threshold can be set in a JSON file or with an `ASMG_*` variable.
 - On Macs below about 83 GB, swap lines act only while the kernel reports memory pressure.
-- Swap-in storm detection: many pages per second read back from swap, for several samples, under kernel pressure. It can pause a worker on smaller Macs and is only reported on larger ones.
+- Swap-in storm detection: many pages per second read back from swap, for several samples, under kernel pressure. It can pause a worker on smaller Macs. On larger ones it is only reported, unless the disk has little room.
 - `--wait-sec`, `--on-timeout`, `--config`, and `--state-dir` on every command. `asmg status --json` lists the thresholds in force.
 - `asmg selftest` checks every probe and pauses and resumes a process it starts itself.
 - `telemetry-history.jsonl` also records the kernel pressure level and the swap-in rate, which the lines for smaller Macs depend on.

@@ -31,7 +31,7 @@ GB in this project means GiB (1024³ bytes).
 
 **Smallest worker = memory / 8, between 1.5 and 4 GB.** Pausing something smaller frees too little to matter and widens the set of processes that can be hit.
 
-**Disk.** Swap files need free space. If swap in use plus free space on the swap volume cannot hold the kill line, the lines drop to 90 % of what fits, but never below a quarter of their default, and the rules for smaller Macs apply at any size: swap lines need kernel pressure, and a swap-in storm can pause a worker. On a 128 GB Mac that happens when less than about 78 GB is available. This is read once, when the command starts.
+**Disk.** Swap files need free space. The guard counts on 90 % of swap in use plus free space on the swap volume. If that cannot hold the kill line, the lines drop to what it can hold, but never below a quarter of their default, and the rules for smaller Macs apply at any size: swap lines need kernel pressure, and a swap-in storm can pause a worker. On a 128 GB Mac that happens when less than about 78 GB is available. This is read once, when the command starts.
 
 **128 GB (in fact 83 GB and up) follows the 0.1.1 rules.** `tests/test_thresholds.py` replays a grid of samples and random walks through a frozen copy of the 0.1.1 rules and requires identical decisions. A storm is reported there (`swap_storm`) but does not pause anything.
 

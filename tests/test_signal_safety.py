@@ -140,7 +140,6 @@ class KillOrderTests(SafetyCase):
             self.assertEqual(self.would_kill([stranger], {900001: dict(record)}),
                              900001 if size >= self.cfg.min_worker_rss_gb else None)
 
-
     def test_the_kill_cooldown_holds_when_ps_cannot_tell_whether_the_worker_has_gone(self):
         """Or the next process would be terminated before the first has given back its memory."""
         child = self.spawn("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
