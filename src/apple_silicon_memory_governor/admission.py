@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator, Optional
 from .config import GovernorConfig
 from .policy import evaluate_zone, is_storm_sample
 from .probes import read_vm_telemetry
-from .signals import outstanding_reservations, process_start_time
+from .signals import outstanding_reservations, start_time_for_record
 from .state import atomic_write_json
 
 REFUSE = "refuse"
@@ -107,7 +107,7 @@ def _reserve(lease: Path, need_gb: float) -> bool:
     """Hold the memory until the command itself is running."""
     return atomic_write_json(lease, {
         "pid": os.getpid(), "pgid": os.getpgrp(), "need_gb": need_gb,
-        "start_time": process_start_time(os.getpid()), "started_at": time.time(),
+        "start_time": start_time_for_record(os.getpid()), "started_at": time.time(),
         "role": "pending"})
 
 

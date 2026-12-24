@@ -76,7 +76,10 @@ def main() -> int:
         done = subprocess.run(["bash", "-c", script(items, source)], cwd=work, env=env,
                               stdin=subprocess.DEVNULL, timeout=900, check=False)
     ran = sum(not reason for _, reason in items)
-    print(f"{'ok' if done.returncode == 0 else 'FAILED'}: {ran} commands run, {len(items) - ran} listed but not run")
+    if done.returncode == 0:
+        print(f"ok: {ran} commands run, {len(items) - ran} listed but not run")
+    else:
+        print("FAILED: stopped at the command above")
     return done.returncode
 
 

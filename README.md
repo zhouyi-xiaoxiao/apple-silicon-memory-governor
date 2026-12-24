@@ -163,7 +163,7 @@ Earlier versions of this file also listed readings during and right after infere
 
 A swap-in storm is 3,500 or more pages per second read back from swap for five samples in a row while the kernel reports `WARN` or `CRITICAL`. It never kills. On Macs of about 83 GB and more it is only reported, so a 128 GB Mac behaves as it did with 0.1.1.
 
-A worker is a process of yours that was started with `governed-run`, or that uses more than a minimum of memory (an eighth of physical memory, between 1.5 and 4 GB), and that is not protected.
+A worker is a process of yours that was started with `governed-run`, or that uses more than a minimum of memory (an eighth of physical memory, between 1.5 and 4 GB), and that is not protected. Jobs started with `governed-run` are chosen first. If there are none, `guard --apply` can stop a large process that has nothing to do with your jobs, such as a development server or a virtual machine; list what must never be touched in `protected_basenames`.
 
 ## Safety model
 
@@ -180,6 +180,7 @@ A guard that is itself killed with `SIGKILL` cannot run its exit handler, and wh
 
 - Thresholds were checked against readings from a 128 GB and a 16 GB Mac, neither of which was out of memory at the time. Other sizes follow the same rules but have not been measured.
 - `Pages wired down`, compressor and GPU figures come from `vm_stat`, `sysctl` and `ioreg`. The compressor names were read on macOS 26.6 and 27.2.1; the names from Apple's published XNU source are tried as well, but have not been tested on an older system. `asmg selftest` tells you if one is missing.
+- `vm_stat`, `sysctl`, `ioreg` and `ps` each get 2 seconds to answer. On a Mac that has already ground to a halt they may not: listing all processes once took 27 s on the overloaded M5 Max. The guard then stops nothing in that sample and tries again in the next one, so it is a tool for staying out of that state, not for getting out of it.
 - Resident size, which decides who counts as a worker, does not include memory that is compressed or swapped out.
 - On Linux only the policy, state and process code runs. There is no telemetry, so `asmg admit` answers no.
 

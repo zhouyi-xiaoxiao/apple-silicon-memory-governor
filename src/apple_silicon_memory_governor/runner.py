@@ -12,7 +12,7 @@ from typing import Optional
 from .admission import ON_TIMEOUT, REFUSE, Admission, admit
 from .cli import add_common_options, need_gb_argument, seconds_argument
 from .config import ConfigError, GovernorConfig
-from .signals import process_start_time
+from .signals import start_time_for_record
 from .state import atomic_write_json
 
 #: Exit code when the job was not started for lack of memory (EX_TEMPFAIL).
@@ -75,8 +75,9 @@ def run_command(command: list[str], need_gb: float, cfg: GovernorConfig,
         signal.signal(sig, forward)
     try:
         proc = subprocess.Popen(command, start_new_session=True)
-        record = {"pid": proc.pid, "pgid": os.getpgid(proc.pid), "need_gb": need_gb,
-                  "start_time": process_start_time(proc.pid), "started_at": time.time(),
+        # A new session leads its own group; asking would fail if it already ended.
+        record = {"pid": proc.pid, "pgid": proc.pid, "need_gb": need_gb,
+                  "start_time": start_time_for_record(proc.pid), "started_at": time.time(),
                   "role": "running", "cmd": command}
         atomic_write_json(lease, record)
         return proc.wait()

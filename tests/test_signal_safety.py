@@ -46,6 +46,9 @@ class SafetyCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.cfg = GovernorConfig(physical_memory_gb=16, state_dir=Path(self._tmp.name),
                                   protected_arg_substrings=(), term_grace_sec=0.3)
+        patience = patch.object(signals, "PS_TIMEOUT_SEC", 60.0)  # a busy test machine is not the subject
+        patience.start()
+        self.addCleanup(patience.stop)
 
     def spawn(self, code="import time; time.sleep(300)", **kwargs):
         child = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, **kwargs)
@@ -60,7 +63,7 @@ class SafetyCase(unittest.TestCase):
                 os.killpg(child.pid, signum)
             except OSError:
                 pass
-        child.wait(timeout=30)
+        child.wait(timeout=90)
         if child.stdout:
             child.stdout.close()
 
@@ -89,7 +92,7 @@ class TerminateIdentityTests(SafetyCase):
                 self.assertIs(signals.terminate_worker(row, self.cfg), expected)
             self.assertIsNone(child.poll())
         self.assertTrue(signals.terminate_worker(row, self.cfg))  # unchanged identity: escalates
-        self.assertEqual(child.wait(timeout=30), -signal.SIGKILL)
+        self.assertEqual(child.wait(timeout=90), -signal.SIGKILL)
 
 
 class StrandedGroupTests(SafetyCase):
@@ -100,7 +103,7 @@ class StrandedGroupTests(SafetyCase):
         self.assertTrue(record["group_stopped"])
         self.assertTrue(wait_for(lambda: state_of(child_pid).startswith("T")))
         os.kill(leader.pid, signal.SIGKILL)  # someone else kills only the leader
-        leader.wait(timeout=30)
+        leader.wait(timeout=90)
         self.assertTrue(state_of(child_pid).startswith("T"))  # nobody else wakes the child
 
         self.assertEqual(signals.resume_all_paused(self.cfg), 1)
@@ -111,9 +114,34 @@ class StrandedGroupTests(SafetyCase):
         child = self.spawn()
         signals.pause_worker(self.row(child.pid), self.cfg, {})
         os.kill(child.pid, signal.SIGKILL)
-        child.wait(timeout=30)
+        child.wait(timeout=90)
         self.assertEqual(signals.resume_all_paused(self.cfg), 0)
         self.assertEqual(load_paused_state(self.cfg), {})
+
+
+class InterruptedPauseTests(SafetyCase):
+    def test_an_exit_signal_right_after_sigstop_still_resumes_the_worker(self):
+        """The handler runs before pause_worker() returns: the pause must count already."""
+        child = self.spawn()
+        row, paused, real = self.row(child.pid), {}, os.killpg
+
+        def stop_then_exit(pgid, signum):
+            real(pgid, signum)
+            if signum == signal.SIGSTOP:  # what install_fail_open_handlers does
+                signals.resume_all_paused(self.cfg, paused)
+                raise SystemExit(143)
+
+        with patch("os.killpg", side_effect=stop_then_exit), self.assertRaises(SystemExit):
+            signals.pause_worker(row, self.cfg, paused)
+        self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
+        self.assertEqual(load_paused_state(self.cfg), {})
+
+    def test_a_failed_sigstop_leaves_no_record(self):
+        child, paused = self.spawn(), {}
+        row = self.row(child.pid)
+        with patch("os.killpg", side_effect=PermissionError):
+            self.assertIsNone(signals.pause_worker(row, self.cfg, paused))
+        self.assertEqual((paused, load_paused_state(self.cfg)), ({}, {}))
 
 
 class SingleGuardTests(SafetyCase):
@@ -164,6 +192,21 @@ class LeaseIdentityTests(SafetyCase):
         row = self.row(child.pid)
         self.assertEqual(self.candidates(pid=child.pid, need_gb=1.0, role="pending",
                                          start_time=row["start_time"]), [])
+
+    def test_a_slow_ps_does_not_cost_a_job_its_lease(self):
+        with patch(MOD + ".signals._ps", side_effect=[b"", b"", b"Sun Dec 13 01:27:04 2026\n"]):
+            self.assertEqual(signals.start_time_for_record(os.getpid()), "Sun Dec 13 01:27:04 2026")
+        with patch(MOD + ".signals._ps", return_value=b"") as ps:
+            self.assertEqual(signals.start_time_for_record(os.getpid()), "")
+            self.assertLess(ps.call_count, 10)
+
+    def test_a_lease_without_a_start_time_still_reserves_memory(self):
+        child = self.spawn()
+        lease = {"pid": child.pid, "need_gb": 3.0, "role": "pending", "start_time": ""}
+        self.assertEqual(self.candidates(**lease), [])  # never a target...
+        self.assertEqual(signals.outstanding_reservations(self.cfg), 3.0)  # ...but the promise holds
+        self.candidates(**dict(lease, start_time=OTHER_TIME))
+        self.assertEqual(signals.outstanding_reservations(self.cfg), 0.0)
 
     def test_a_malformed_lease_does_not_break_the_guard(self):
         self.assertEqual(self.candidates(pid=os.getpid(), need_gb="lots", role="running"), [])

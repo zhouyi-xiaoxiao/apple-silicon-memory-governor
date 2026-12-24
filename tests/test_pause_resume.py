@@ -65,6 +65,9 @@ class ChildCase(unittest.TestCase):
         # run must not decide whether the child counts as protected.
         self.cfg = GovernorConfig(state_dir=Path(self._tmp.name), protected_arg_substrings=(),
                                   resume_cooldown_sec=0.0)
+        patience = patch.object(signals, "PS_TIMEOUT_SEC", 60.0)  # a busy test machine is not the subject
+        patience.start()
+        self.addCleanup(patience.stop)
 
     def spawn(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
@@ -130,7 +133,8 @@ class LstartParsingTests(unittest.TestCase):
             "x 1 9 501 S 4096 10:00 Mon Jan 5 09:00:00 2026 cmd"))
 
     def test_snapshot_matches_ps_lstart_for_a_real_process(self):
-        me = [r for r in signals._process_rows() if r["pid"] == os.getpid()]
+        with patch.object(signals, "PS_TIMEOUT_SEC", 60.0):
+            me = [r for r in signals._process_rows() if r["pid"] == os.getpid()]
         self.assertEqual(len(me), 1)
         raw = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "lstart="],
                              stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"},
@@ -195,11 +199,13 @@ class PauseResumeRealProcessTests(ChildCase):
             self.assertIn(child.pid, load_paused_state(self.cfg))
 
             # Still at 85%: stays paused, nothing else is paused, no resume.
-            hold = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False)
+            # Fixed clock: on a stalled machine real time could pass max_pause_sec.
+            soon = paused[child.pid]["paused_at"] + 1
+            hold = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False, now=soon)
             self.assertEqual(hold["resumed"], 0)
             self.assertTrue(is_stopped(child.pid))
 
-            relief = [signals.guard_step(self.cfg, metrics(seg=60.0), controller, paused, dry_run=False)
+            relief = [signals.guard_step(self.cfg, metrics(seg=60.0), controller, paused, dry_run=False, now=soon)
                       for _ in range(3)]
         self.assertEqual(relief[0]["resumed"], 0)
         self.assertEqual(relief[1]["resumed"], 0)
@@ -272,12 +278,13 @@ class PauseResumeRealProcessTests(ChildCase):
         self.assertIsNotNone(signals.pause_worker(self.row(child.pid), self.cfg, paused))
         self.assertTrue(wait_for(lambda: is_stopped(child.pid)))
         controller = GuardController()
+        soon = paused[child.pid]["paused_at"] + 1  # fixed clock, as above
         with patch.object(GuardController, "step", side_effect=RuntimeError("boom")):
             for _ in range(4):
-                out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False)
+                out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False, now=soon)
                 self.assertFalse(out["guard_degraded"])
             self.assertTrue(is_stopped(child.pid))
-            out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False)
+            out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False, now=soon)
         self.assertTrue(out["guard_degraded"])
         self.assertEqual(out["resumed"], 1)
         self.assertTrue(wait_for(lambda: not is_stopped(child.pid)))
@@ -532,6 +539,7 @@ from unittest.mock import patch
 from apple_silicon_memory_governor import cli, signals
 from apple_silicon_memory_governor.config import GovernorConfig
 
+signals.PS_TIMEOUT_SEC = 60.0
 target, state_dir = int(sys.argv[1]), sys.argv[2]
 cfg = GovernorConfig(state_dir=Path(state_dir), protected_arg_substrings=())
 

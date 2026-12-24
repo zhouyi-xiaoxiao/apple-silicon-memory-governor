@@ -25,6 +25,8 @@ from .state import load_paused_state, read_active_leases, save_paused_state
 #: ``ps -o lstart=`` always prints five tokens under ``LC_ALL=C``,
 #: for example ``Sun Dec 13 01:27:04 2026`` (day of month may be padded).
 LSTART_TOKENS = 5
+#: No answer within this time counts as "unknown", which never stops anything.
+PS_TIMEOUT_SEC = 2.0
 _PS_COLUMNS = "pid=,ppid=,pgid=,uid=,state=,rss=,etime=,lstart=,comm="
 _PS_LEADING_FIELDS = 7  # pid ppid pgid uid state rss etime
 
@@ -36,7 +38,7 @@ RETRY = "retry"
 def _ps(args: list[str]) -> bytes:
     try:
         result = subprocess.run(["ps"] + args, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=2.0,
+                                stderr=subprocess.DEVNULL, timeout=PS_TIMEOUT_SEC,
                                 env={**os.environ, "LC_ALL": "C"}, check=False)
         return bytes(result.stdout)
     except (OSError, subprocess.SubprocessError):
@@ -69,6 +71,19 @@ def process_state(pid: int) -> str:
 def process_start_time(pid: int) -> str:
     """Return the normalised ``lstart`` of a process, or an empty string."""
     return normalize_lstart(_ps(["-p", str(pid), "-o", "lstart="]).decode("utf-8", "replace"))
+
+
+def start_time_for_record(pid: int, attempts: int = 5) -> str:
+    """Start time of a live process to write into a lease.
+
+    ``ps`` can miss its time limit on a busy machine. A lease without a start
+    time never marks a worker, so it is worth asking again.
+    """
+    for _ in range(attempts):
+        started = process_start_time(pid)
+        if started or not pid_alive(pid):
+            return started
+    return ""
 
 
 def _has_exited(pid: int) -> bool:
@@ -189,9 +204,9 @@ def outstanding_reservations(cfg: GovernorConfig) -> float:
             total += need
             continue
         owner = _lease_owner(lease, rows)
-        if owner is None:
-            continue
-        if lease.get("role") == "running":
+        if owner is None and normalize_lstart(lease.get("start_time", "")):
+            continue  # the PID belongs to someone else now
+        if owner is not None and lease.get("role") == "running":
             used = sum(row["rss_gb"] for row in rows.values() if row["pgid"] == owner["pgid"])
             need = max(0.0, need - used)
         total += need
@@ -247,15 +262,18 @@ def pause_worker(worker: dict[str, Any], cfg: GovernorConfig,
               "paused_at": time.time(), "reason": reason, "group_stopped": group}
     if not save_paused_state(cfg, {**state, pid: record}):
         return None
+    # Known in memory before the signal as well: an exit handler can run right
+    # after SIGSTOP, and it resumes only what it finds here.
+    state[pid] = record
     try:
         if group:
             os.killpg(pgid, signal.SIGSTOP)
         else:
             os.kill(pid, signal.SIGSTOP)
     except OSError:
+        state.pop(pid, None)
         save_paused_state(cfg, state)
         return None
-    state[pid] = record
     return record
 
 

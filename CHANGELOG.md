@@ -12,7 +12,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 - **`asmg admit`** answers no for jobs that do not fit and whenever the guard would be pausing; 0.1.1 answered no only in the kill zone. Its output is now the decision (`admitted`, `reason`, `projected_gb`, ...) instead of the whole telemetry sample; use `asmg status --json` for that.
 - **`asmg selftest`** exits with 1 if a check fails.
 - `effective_committed_gb` now counts wired, anonymous, compressed and swapped memory. It used to be wired plus swap only. `swapins_per_sec` is now pages per second; it used to be the growth of used swap in bytes.
-- A leftover lease from a 0.1.1 `governed-run` that is still running is no longer trusted, because it has no start time.
+- Jobs started by a 0.1.1 `governed-run` that are still running are no longer preferred as workers, because their lease has no start time.
 - In the Python API, `runner.admit()` returns an `Admission` object (true or false in a condition), `GovernorConfig` fields that depend on memory are filled in when left at `None`, and the unused fields `pause_swapfiles` and `resume_swapfiles` are gone.
 
 ### Added
@@ -30,9 +30,11 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 - A reused PID could be terminated in place of the worker it once belonged to; the start time is now checked before `SIGTERM` and before `SIGKILL`.
 - A lease left behind by a killed `governed-run` could mark an unrelated process as a worker.
 - If a paused worker was killed from outside, the other members of its process group stayed stopped for good.
+- If the guard was told to exit in the instant after it had paused a worker, that worker stayed stopped and its record was lost.
 - Two guards with `--apply` could overwrite each other's pause records and leave a worker stopped. The second one now exits with code 3.
 - The GPU probe looked for the wrong registry entry and fell back to dumping the whole I/O registry on every sample, which took 1.6 to 2.5 s on an M5 Max against a 2 s limit. It now asks the accelerator directly (0.05 to 0.08 s).
 - `sysctl` values were matched by position, so a name unknown to an older macOS shifted all the following ones.
+- `governed-run` exited with 1 and a traceback when the command had already ended before its process group was looked up. It now returns the exit code of the command.
 - `swapfile_count` was always 0 because the wrong directory was read.
 - Swap figures could be misread in locales with a decimal comma.
 

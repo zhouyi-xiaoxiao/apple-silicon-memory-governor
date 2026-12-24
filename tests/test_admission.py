@@ -125,7 +125,7 @@ class WaitTests(AdmissionCase):
 
         with patch(MOD + ".admission.read_vm_telemetry", side_effect=slow_sample), \
                 patch(MOD + ".admission.outstanding_reservations", side_effect=reserved), \
-                patch(MOD + ".admission.process_start_time", return_value="x"):
+                patch(MOD + ".admission.start_time_for_record", return_value="x"):
             threads = [threading.Thread(target=request, args=(name,)) for name in "ab"]
             for thread in threads:
                 thread.start()
@@ -212,6 +212,26 @@ class GovernedRunTests(AdmissionCase):
         code, ran, message = self.run_command(sample(committed=22.0), wait_sec=0.0, on_timeout="run")
         self.assertEqual((code, ran), (0, True))
         self.assertIn("starting anyway", message)
+
+    def test_a_command_that_ends_at_once_keeps_its_exit_code(self):
+        """macOS answers "no such process" for a child that has already ended."""
+        real = subprocess.Popen
+
+        def ended(*args, **kwargs):
+            process = real(*args, **kwargs)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    os.getpgid(process.pid)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            return process
+
+        for command, expected in ((["true"], 0), (["false"], 1)):
+            with self.telemetry(sample()), patch("signal.signal"), \
+                    patch(MOD + ".runner.subprocess.Popen", side_effect=ended):
+                self.assertEqual(runner.run_command(command, 1.0, self.cfg), expected)
 
     def test_a_fitting_command_runs_quietly(self):
         code, ran, message = self.run_command(sample())
