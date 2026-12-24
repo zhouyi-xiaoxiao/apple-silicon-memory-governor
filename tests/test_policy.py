@@ -4,7 +4,7 @@ from apple_silicon_memory_governor.policy import GuardController, evaluate_zone
 
 class PolicyTests(unittest.TestCase):
     def setUp(self):
-        self.cfg = GovernorConfig(state_dir='/tmp/asmg-test')
+        self.cfg = GovernorConfig(physical_memory_gb=128, state_dir='/tmp/asmg-test')
     def metrics(self, seg=0, swap=0, wired=0, valid=True):
         return {'telemetry_valid': valid, 'compressor_segment_pct': seg, 'swap_used_gb': swap, 'wired_projected_gb': wired, 'disk_free_gb': 100}
     def test_green(self): self.assertEqual(evaluate_zone(self.metrics(), self.cfg), 'GREEN')

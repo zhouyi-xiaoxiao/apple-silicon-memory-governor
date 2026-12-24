@@ -1,0 +1,59 @@
+# Where the default thresholds come from
+
+Up to 0.1.1 the swap lines were fixed at 62 GB (pause) and 70 GB (kill). They were chosen on a 128 GB Mac. A 16 GB Mac is unusable long before it has swapped 62 GB, so the guard never acted there. Since 0.2.0 the defaults are derived from physical memory and from the swap space the disk still allows.
+
+GB in this project means GiB (1024³ bytes).
+
+## Defaults by memory size
+
+| Memory | Resume swap | Pause swap | Kill swap | Admission limit | Wired warning | Smallest worker | Swap lines need kernel pressure |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 8 GB | 5.42 | 6.0 | 6.77 | 11.88 | 5.88 | 1.5 | yes |
+| 16 GB | 10.84 | 12.0 | 13.55 | 23.75 | 11.75 | 2.0 | yes |
+| 24 GB | 16.26 | 18.0 | 20.32 | 35.62 | 17.62 | 3.0 | yes |
+| 36 GB | 24.39 | 27.0 | 30.48 | 53.44 | 26.44 | 4.0 | yes |
+| 64 GB | 43.35 | 48.0 | 54.19 | 95.0 | 47.0 | 4.0 | yes |
+| 128 GB | 56.0 | 62.0 | 70.0 | 190.0 | 94.0 | 4.0 | no |
+
+`ASMG_PHYSICAL_MEMORY_GB=24 asmg status --json` prints the values for another size; the `thresholds` object of a plain `asmg status --json` shows the ones in force on your machine.
+
+## Reasons
+
+**Pause swap = 0.75 × memory, at most 62 GB.** Scaling the 128 GB line down in proportion (0.48 × memory) would put a 16 GB Mac at 7.75 GB. A 16 GB M1 Pro (macOS 27.2.1), read on 2026-12-24 during normal use, had 5.93 GB of swap in use while the kernel reported `NORMAL` pressure and no page was read back from swap in ten seconds. A line 1.8 GB above everyday use would stop innocent processes. 12 GB is twice that reading. Resume and kill keep their 0.1.1 ratio to the pause line (56 : 62 : 70).
+
+**Below the 62 GB cap, swap lines need the kernel to agree.** Swap in use says how much was moved out at some point, not that memory is short now. So on Macs under about 83 GB, crossing the pause line pauses only at kernel level `WARN` or higher, and crossing the kill line kills only at `CRITICAL` (`kern.memorystatus_vm_pressure_level`). Otherwise the zone is `YELLOW` and nothing is signalled. For the same reason a paused worker is also resumed once the kernel is back to `NORMAL`, even if swap has not drained. Set `swap_needs_pressure` to `false` to get the plain 0.1.1 comparison.
+
+**Compressor lines stay at 74 / 82 / 90 % for every size.** They are a share of the kernel's own limit, and the kernel already sizes that limit per machine: `vm.compressor.segment.limit` was 838,860 on the 16 GB Mac and 2,516,582 on the 128 GB one.
+
+**Admission limit = 1.48 × memory** (128 GB → 190 GB, as before). This one *is* scaled in proportion, because its failure mode is mild: a job that is refused can be retried, a process that is stopped wrongly cannot be un-interrupted.
+
+**Swap-in storm = 3,500 pages/s for 5 samples at kernel level `WARN` or higher.** A page is 16 KB, so this is about 57 MB/s read back from swap. In three and a half days of recordings from the 128 GB Mac (94,886 samples, December 2026) 226 samples exceeded this rate, in 145 bursts. 132 of those lasted one or two samples, and no pause or kill line was reached in any of them. In some, memory in use had just dropped by tens of GB, which looks like processes reading their pages back after a large one left. That is why the rate alone does nothing.
+
+**Smallest worker = memory / 8, between 1.5 and 4 GB.** Pausing something smaller frees too little to matter and widens the set of processes that can be hit.
+
+**Disk.** Swap files need free space. If swap in use plus free space on the swap volume cannot hold the kill line, the lines drop to 90 % of what fits, but never below a quarter of their default, and always need kernel pressure. This is read once, when the command starts.
+
+**128 GB (in fact 83 GB and up) follows the 0.1.1 rules.** `tests/test_thresholds.py` replays a grid of samples and random walks through a frozen copy of the 0.1.1 rules and requires identical decisions. A storm is reported there (`swap_storm`) but does not pause anything.
+
+## What has not been measured
+
+Only the 16 GB and 128 GB Macs above were read, and neither was out of memory at the time. The 8, 24, 36 and 64 GB columns follow from the rules, not from measurements. The per-size ramps in `tests/test_replay.py` are constructed from the shape of a recorded climb. If you run `asmg guard` in its default dry-run mode on another size, `telemetry-history.jsonl` from the state directory is useful evidence in an issue.
+
+## Changing a value
+
+Every number can be set in a JSON file (`~/.config/apple-silicon-memory-governor/config.json`, or `--config`, or `ASMG_CONFIG`) or with an environment variable: `ASMG_` plus the upper-case name. Order: environment, then file, then derived default.
+
+| Name | Meaning |
+| --- | --- |
+| `physical_memory_gb`, `available_swap_gb` | what the defaults are derived from |
+| `resume_swap_gb`, `pause_swap_gb`, `kill_swap_gb` | swap lines |
+| `resume_seg_pct`, `pause_seg_pct`, `kill_seg_pct`, `immediate_kill_seg_pct` | compressor lines; the last one skips the three-sample wait |
+| `swap_needs_pressure`, `storm_pauses` | `true` / `false` |
+| `thrash_swapins_per_sec`, `storm_samples` | swap-in storm |
+| `pool_cap_gb`, `admission_wait_sec`, `admission_poll_sec` | admission |
+| `wired_warn_gb`, `evict_wired_gb`, `min_disk_free_gb` | advisory lines |
+| `min_worker_rss_gb` | smallest process considered |
+| `max_pause_sec`, `pause_cooldown_sec`, `resume_cooldown_sec`, `kill_cooldown_sec`, `term_grace_sec` | timing |
+| `pause_climb_seg_delta`, `pause_climb_swap_delta` | how much worse it must get before a second worker is paused |
+
+If you change one line of a group, the others move only when they would otherwise be out of order. The file may also contain `state_dir`, and `protected_basenames` / `protected_arg_substrings`, which add to the built-in lists. Unknown names and contradictory lines are errors (exit code 2).

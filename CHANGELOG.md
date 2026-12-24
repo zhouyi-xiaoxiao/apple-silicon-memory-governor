@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.0
+
+Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` mean something.
+
+### Upgrading from 0.1.1
+
+- **128 GB Macs:** the guard takes the same pause, resume and kill decisions as before. A test replays samples through a frozen copy of the 0.1.1 rules to hold this. An exception is a disk too full to hold 70 GB of swap, where the lines are now lower.
+- **Smaller Macs:** the guard now acts. In 0.1.1 it waited for 62 GB of swap, which these machines do not reach. Run it without `--apply` first and look at what it would do.
+- **`governed-run` can refuse.** It exits with 75 and does not start the command if there is no room within 30 minutes. 0.1.1 always started it in the end. `--on-timeout run` restores that.
+- **`asmg admit`** answers no for jobs that do not fit and whenever the guard would be pausing; 0.1.1 answered no only in the kill zone. Its output is now the decision (`admitted`, `reason`, `projected_gb`, ...) instead of the whole telemetry sample; use `asmg status --json` for that.
+- **`asmg selftest`** exits with 1 if a check fails.
+- `effective_committed_gb` now counts wired, anonymous, compressed and swapped memory. It used to be wired plus swap only. `swapins_per_sec` is now pages per second; it used to be the growth of used swap in bytes.
+- A leftover lease from a 0.1.1 `governed-run` that is still running is no longer trusted, because it has no start time.
+- In the Python API, `runner.admit()` returns an `Admission` object (true or false in a condition), `GovernorConfig` fields that depend on memory are filled in when left at `None`, and the unused fields `pause_swapfiles` and `resume_swapfiles` are gone.
+
+### Added
+
+- Default lines derived from physical memory and available swap space, with a table and reasons in `docs/THRESHOLDS.md`. Every number can be set in a JSON file or with an `ASMG_*` variable.
+- On Macs below about 83 GB, swap lines act only while the kernel reports memory pressure.
+- Swap-in storm detection: many pages per second read back from swap, for several samples, under kernel pressure. It can pause a worker on smaller Macs and is only reported on larger ones.
+- `--wait-sec`, `--on-timeout`, `--config`, and `--state-dir` on every command. `asmg status --json` lists the thresholds in force.
+- `asmg selftest` checks every probe and pauses and resumes a process it starts itself.
+
+### Fixed
+
+- `--need-gb` was ignored.
+- `selftest` printed `true` without testing anything.
+- A reused PID could be terminated in place of the worker it once belonged to; the start time is now checked before `SIGTERM` and before `SIGKILL`.
+- A lease left behind by a killed `governed-run` could mark an unrelated process as a worker.
+- If a paused worker was killed from outside, the other members of its process group stayed stopped for good.
+- Two guards with `--apply` could overwrite each other's pause records and leave a worker stopped. The second one now exits with code 3.
+- The GPU probe looked for the wrong registry entry and fell back to dumping the whole I/O registry on every sample, which took 1.6 to 2.5 s on an M5 Max against a 2 s limit. It now asks the accelerator directly (0.05 to 0.08 s).
+- `sysctl` values were matched by position, so a name unknown to an older macOS shifted all the following ones.
+- `swapfile_count` was always 0 because the wrong directory was read.
+- Swap figures could be misread in locales with a decimal comma.
+
+### Known limits
+
+- Only a 128 GB and a 16 GB Mac were read to set the defaults. See "What has not been measured" in `docs/THRESHOLDS.md`.
+
 ## 0.1.1
 
 Fixes for `guard --apply`. Dry-run behaviour is unchanged apart from output keys.

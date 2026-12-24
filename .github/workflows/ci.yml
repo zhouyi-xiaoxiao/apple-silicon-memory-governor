@@ -9,7 +9,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.9", "3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     env:
       PYTHONPATH: src
@@ -20,9 +20,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
-        timeout-minutes: 5
+        timeout-minutes: 10
       - name: Byte-compile check
-        run: python -m compileall -q src tests
+        run: python -m compileall -q src tests scripts
       - name: Install package and verify CLI entry points
         run: |
           python -m pip install --upgrade pip setuptools wheel
@@ -30,5 +30,8 @@ jobs:
           asmg --help
           governed-run --help
           asmg selftest
+      - name: Run the README commands against an installed copy
+        run: python scripts/run_readme_commands.py --source .
+        timeout-minutes: 10
       - name: Hygiene check (raw-byte subprocess & no hardcoded paths)
         run: '! grep -R -nE "text=True|universal_newlines|/Users/" src --include="*.py"'

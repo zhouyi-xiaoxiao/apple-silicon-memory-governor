@@ -2,24 +2,54 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from .config import GovernorConfig
 
+NORMAL, WARN, CRITICAL = 1, 2, 4
+_LEVEL_BY_NAME = {"NORMAL": NORMAL, "WARN": WARN, "CRITICAL": CRITICAL}
+
+
+def kernel_pressure_level(metrics: dict[str, Any]) -> int:
+    """Return 1, 2 or 4 as the kernel reports it, or 0 when unknown."""
+    level = metrics.get("vm_pressure_level")
+    if level in (NORMAL, WARN, CRITICAL):
+        return int(level)
+    return _LEVEL_BY_NAME.get(str(metrics.get("vm_pressure", "")), 0)
+
 
 def evaluate_zone(metrics: dict[str, Any], cfg: GovernorConfig) -> str:
-    """Classify pressure while keeping wired memory advisory-only."""
+    """Classify one sample while keeping wired memory advisory-only.
+
+    With ``swap_needs_pressure`` (the default below the reference size) the
+    pause line needs kernel level WARN and the kill line CRITICAL. Swap that
+    is merely full of cold pages is then YELLOW, not a reason to stop anything.
+    """
     seg = float(metrics.get("compressor_segment_pct", 0.0))
     swap = float(metrics.get("swap_used_gb", 0.0))
-    if seg >= cfg.kill_seg_pct or swap >= cfg.kill_swap_gb:
+    level = kernel_pressure_level(metrics)
+    may_pause = not cfg.swap_needs_pressure or level >= WARN
+    may_kill = not cfg.swap_needs_pressure or level >= CRITICAL
+    if seg >= cfg.kill_seg_pct or (swap >= cfg.kill_swap_gb and may_kill):
         return "RED_KILL"
-    if seg >= cfg.pause_seg_pct or swap >= cfg.pause_swap_gb:
+    if seg >= cfg.pause_seg_pct or (swap >= cfg.pause_swap_gb and may_pause):
         return "ORANGE_PAUSE"
-    if (metrics.get("wired_projected_gb", 0.0) >= 94.0 or
+    if (swap >= cfg.pause_swap_gb or
+            metrics.get("wired_projected_gb", 0.0) >= cfg.wired_warn_gb or
             metrics.get("disk_free_gb", cfg.min_disk_free_gb) < cfg.min_disk_free_gb):
         return "YELLOW"
     return "GREEN"
+
+
+def is_storm_sample(metrics: dict[str, Any], cfg: GovernorConfig) -> bool:
+    """True when pages are read back from swap fast *while* memory is short.
+
+    A burst of swap-ins at NORMAL pressure is usually recovery: a big process
+    has exited and others are reading their pages back.
+    """
+    rate = float(metrics.get("swapins_per_sec") or 0.0)
+    return rate >= cfg.thrash_swapins_per_sec and kernel_pressure_level(metrics) >= WARN
 
 
 @dataclass
@@ -31,10 +61,14 @@ class GuardController:
     worker is already stopped, need the cooldown to elapse and pressure to
     have climbed since the previous pause, so one stabilising pause does not
     cascade through every worker.
+
+    A swap-in storm needs ``storm_samples`` consecutive samples. Where
+    ``storm_pauses`` is set it counts as pause pressure; it never kills.
     """
 
     orange_streak: int = 0
     red_streak: int = 0
+    storm_streak: int = 0
     resume_streak: int = 0
     last_pause_at: float = float("-inf")
     last_kill_at: float = float("-inf")
@@ -57,16 +91,19 @@ class GuardController:
         if paused_count is not None:
             self.paused_count = max(0, int(paused_count))
         if not metrics.get("telemetry_valid", False):
-            self.orange_streak = self.red_streak = self.resume_streak = 0
+            self.orange_streak = self.red_streak = self.storm_streak = self.resume_streak = 0
             return {"zone": "BLACKOUT", "pause": False, "kill": False, "resume": False,
-                    "evict_requested": False}
+                    "evict_requested": False, "swap_storm": False}
         zone = evaluate_zone(metrics, cfg)
         seg = float(metrics.get("compressor_segment_pct", 0.0))
         swap = float(metrics.get("swap_used_gb", 0.0))
         self.last_seg, self.last_swap = seg, swap
         self.orange_streak = self.orange_streak + 1 if zone in {"ORANGE_PAUSE", "RED_KILL"} else 0
         self.red_streak = self.red_streak + 1 if zone == "RED_KILL" else 0
-        immediate_red = seg >= 94.0
+        storm_now = is_storm_sample(metrics, cfg)
+        self.storm_streak = self.storm_streak + 1 if storm_now else 0
+        storm = self.storm_streak >= cfg.storm_samples
+        immediate_red = seg >= cfg.immediate_kill_seg_pct
         kill = ((immediate_red or self.red_streak >= 3) and
                 current - self.last_kill_at >= cfg.kill_cooldown_sec)
         if self.paused_count > 0:
@@ -75,16 +112,26 @@ class GuardController:
             may_pause = climbed and current - self.last_pause_at >= cfg.pause_cooldown_sec
         else:
             may_pause = True
-        pause = (self.orange_streak >= 3 and not kill and may_pause and
+        storm_pause = storm and bool(cfg.storm_pauses)
+        pause = ((self.orange_streak >= 3 or storm_pause) and not kill and may_pause and
                  current >= self.post_resume_grace_until)
-        below = seg < cfg.resume_seg_pct and swap < cfg.resume_swap_gb
-        self.resume_streak = self.resume_streak + 1 if below else 0
+        if storm_pause and zone in {"GREEN", "YELLOW"}:
+            zone = "ORANGE_PAUSE"
+        # Swapped-out pages stay on disk until something touches them, so on a
+        # small Mac "the kernel is back to NORMAL" also counts as relief.
+        swap_relieved = swap < cfg.resume_swap_gb or (
+            bool(cfg.swap_needs_pressure) and kernel_pressure_level(metrics) == NORMAL)
+        relieved = seg < cfg.resume_seg_pct and swap_relieved and not (
+            storm_now and bool(cfg.storm_pauses))
+        self.resume_streak = self.resume_streak + 1 if relieved else 0
         resume = (self.paused_count > 0 and self.resume_streak >= 3 and
                   current >= self.post_resume_grace_until and
                   current - self.last_pause_at >= cfg.resume_cooldown_sec and
                   current - self.last_resume_at >= cfg.resume_cooldown_sec)
         return {"zone": zone, "pause": pause, "kill": kill, "resume": resume,
-                "evict_requested": zone == "YELLOW" and metrics.get("wired_projected_gb", 0) >= 102.0}
+                "evict_requested": (zone == "YELLOW" and
+                                    metrics.get("wired_projected_gb", 0) >= cfg.evict_wired_gb),
+                "swap_storm": storm}
 
     def note_pause(self, now: float | None = None, seg: float | None = None,
                    swap: float | None = None) -> None:

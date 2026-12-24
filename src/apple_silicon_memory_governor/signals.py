@@ -11,6 +11,7 @@ Safety rules enforced here:
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import signal
 import subprocess
@@ -60,12 +61,19 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def process_state(pid: int) -> str:
+    """Return the ``ps`` state letters, or an empty string."""
+    return _ps(["-p", str(pid), "-o", "state="]).decode("utf-8", "replace").strip()
+
+
+def process_start_time(pid: int) -> str:
+    """Return the normalised ``lstart`` of a process, or an empty string."""
+    return normalize_lstart(_ps(["-p", str(pid), "-o", "lstart="]).decode("utf-8", "replace"))
+
+
 def _has_exited(pid: int) -> bool:
     """True once the process is gone or is only an unreaped zombie."""
-    if not pid_alive(pid):
-        return True
-    state = _ps(["-p", str(pid), "-o", "state="]).decode("utf-8", "replace").strip()
-    return state.startswith("Z")
+    return not pid_alive(pid) or process_state(pid).startswith("Z")
 
 
 def verified_lstart(pid: int, expected: str) -> Optional[bool]:
@@ -79,11 +87,11 @@ def verified_lstart(pid: int, expected: str) -> Optional[bool]:
         return False
     wanted = normalize_lstart(expected)
     if not wanted:
-        state = _ps(["-p", str(pid), "-o", "state="]).decode("utf-8", "replace").strip()
+        state = process_state(pid)
         if not state:
             return None
         return state.startswith("T")
-    current = normalize_lstart(_ps(["-p", str(pid), "-o", "lstart="]).decode("utf-8", "replace"))
+    current = process_start_time(pid)
     if not current:
         return None
     wanted_tokens = wanted.split()
@@ -150,19 +158,60 @@ def is_safe_group(pid: int, pgid: int, cfg: GovernorConfig) -> bool:
     return all(not is_protected(int(row["pid"]), cfg) for row in members)
 
 
+def _lease_owner(lease: dict[str, Any], rows: dict[int, dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Return the snapshot row of the process that holds a lease.
+
+    A ``governed-run`` that was killed leaves its lease file behind, and its
+    PID may since belong to something else, so the start time must match.
+    """
+    try:
+        row = rows.get(int(lease["pid"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    started = normalize_lstart(lease.get("start_time", ""))
+    return row if row is not None and started and row["start_time"] == started else None
+
+
+def outstanding_reservations(cfg: GovernorConfig) -> float:
+    """GB promised to governed jobs that they have not taken up yet.
+
+    What a running job already occupies shows up in the memory telemetry;
+    only the rest of its request still has to be kept free.
+    """
+    leases = read_active_leases(cfg)["leases"]
+    if not leases:
+        return 0.0
+    rows = {row["pid"]: row for row in _process_rows()}
+    total = 0.0
+    for lease in leases:
+        need = max(0.0, float(lease.get("need_gb", 0.0)))
+        if not rows:  # ps gave no answer: keep the whole request reserved
+            total += need
+            continue
+        owner = _lease_owner(lease, rows)
+        if owner is None:
+            continue
+        if lease.get("role") == "running":
+            used = sum(row["rss_gb"] for row in rows.values() if row["pgid"] == owner["pgid"])
+            need = max(0.0, need - used)
+        total += need
+    return total
+
+
 def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
                        include_stopped: bool = False) -> list[dict[str, Any]]:
     """Rank live lease workers first, then memory-heavy processes."""
     skip = {int(pid) for pid in exclude} | {1, os.getpid(), os.getppid()}
+    rows = _process_rows()
+    by_pid = {row["pid"]: row for row in rows}
     lease_pids = set()
-    for lease in read_active_leases(cfg).get("leases", []):
-        try:
-            lease_pids.add(int(lease["pid"]))
-        except (KeyError, TypeError, ValueError):
-            continue
+    for lease in read_active_leases(cfg)["leases"]:
+        owner = _lease_owner(lease, by_pid) if lease.get("role") == "running" else None
+        if owner is not None:
+            lease_pids.add(owner["pid"])
     uid = os.getuid()
     candidates = []
-    for row in _process_rows():
+    for row in rows:
         pid = row["pid"]
         if pid in skip or row["uid"] != uid:
             continue
@@ -219,16 +268,27 @@ def resume_one(pid: int, record: dict[str, Any], cfg: GovernorConfig,
     With ``fail_open`` an unknown identity is still resumed, because a stray
     ``SIGCONT`` is harmless while a stranded ``SIGSTOP`` is not.
     """
-    identity = verified_lstart(pid, str(record.get("start_time", "")))
-    if identity is False:
-        return GONE
-    if identity is None and not fail_open:
-        return RETRY
     try:
         pgid = int(record.get("pgid", 0) or 0)
     except (TypeError, ValueError):
         pgid = 0
     grouped = bool(record.get("group_stopped")) and pgid > 1 and pgid != os.getpgrp()
+    identity = verified_lstart(pid, str(record.get("start_time", "")))
+    if identity is False:
+        # The worker died while its group was stopped: its children are still
+        # stopped and nothing else would ever wake them. While a group has
+        # members its number is not handed out again, so this is still ours.
+        if grouped and not pid_alive(pid):
+            try:
+                os.killpg(pgid, signal.SIGCONT)
+                return RESUMED
+            except ProcessLookupError:
+                return GONE
+            except OSError:
+                return RETRY
+        return GONE
+    if identity is None and not fail_open:
+        return RETRY
     if grouped:
         try:
             os.killpg(pgid, signal.SIGCONT)
@@ -246,8 +306,15 @@ def resume_one(pid: int, record: dict[str, Any], cfg: GovernorConfig,
 
 def terminate_worker(worker: dict[str, Any], cfg: GovernorConfig,
                      reason: str = "red-pressure") -> bool:
-    """Escalate SIGCONT, SIGTERM, then SIGKILL after a bounded grace period."""
+    """Escalate SIGCONT, SIGTERM, then SIGKILL after a bounded grace period.
+
+    The start time is checked before the first signal and again before
+    ``SIGKILL``: a PID can be reused while the snapshot is being ranked.
+    """
     pid, pgid = int(worker["pid"]), int(worker.get("pgid", worker["pid"]))
+    start_time = normalize_lstart(worker.get("start_time", ""))
+    if not start_time or verified_lstart(pid, start_time) is not True:
+        return False
     if is_protected(pid, cfg):
         return False
     group = is_safe_group(pid, pgid, cfg)
@@ -270,6 +337,9 @@ def terminate_worker(worker: dict[str, Any], cfg: GovernorConfig,
         if _has_exited(pid):
             return True
         time.sleep(0.1)
+    identity = verified_lstart(pid, start_time)
+    if identity is not True:
+        return identity is False  # gone, or not provably ours: do not escalate
     try:
         send(signal.SIGKILL)
         return True
@@ -298,6 +368,23 @@ def resume_all_paused(cfg: GovernorConfig,
 def recover_stopped_workers(cfg: GovernorConfig) -> int:
     """Startup reconciliation: resume whatever a previous guard left stopped."""
     return resume_all_paused(cfg, fail_open=True)
+
+
+def acquire_guard_lock(cfg: GovernorConfig) -> Optional[int]:
+    """Let one ``guard --apply`` own a state directory.
+
+    Two guards would overwrite each other's pause records, and a worker whose
+    record is lost stays stopped. Returns an open descriptor to keep for the
+    lifetime of the guard (the kernel drops the lock if it dies), or ``None``.
+    """
+    cfg.ensure_state_dir()
+    fd = os.open(cfg.path("guard.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
 
 
 def install_fail_open_handlers(cleanup: Callable[[], Any]) -> None:

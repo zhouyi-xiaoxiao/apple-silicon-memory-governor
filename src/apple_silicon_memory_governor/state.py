@@ -149,8 +149,10 @@ def load_autotune(cfg: GovernorConfig) -> dict[str, Any]:
     loaded = _read_json(cfg.path("autotune.json"))
     if isinstance(loaded, dict):
         default.update(loaded)
+    # 54-65 GB around a 62 GB pause line on the 128 GB reference machine.
+    low, high = cfg.pause_swap_gb * 54.0 / 62.0, cfg.pause_swap_gb * 65.0 / 62.0
     default["pause_seg_pct"] = min(85.0, max(76.0, float(default["pause_seg_pct"])))
-    default["pause_swap_gb"] = min(65.0, max(54.0, float(default["pause_swap_gb"])))
+    default["pause_swap_gb"] = round(min(high, max(low, float(default["pause_swap_gb"]))), 2)
     return default
 
 
@@ -192,10 +194,10 @@ def read_active_leases(cfg: GovernorConfig) -> dict[str, Any]:
             continue
         try:
             pid = int(record["pid"])
+            need = float(record.get("need_gb", 0.0))
             os.kill(pid, 0)
         except (KeyError, TypeError, ValueError, OSError):
             continue
-        need = float(record.get("need_gb", 0.0))
         reserved += max(0.0, need)
         leases.append(record)
     return {"leases": leases, "reserved_inflight_gb": reserved}

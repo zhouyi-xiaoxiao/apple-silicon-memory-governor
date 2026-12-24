@@ -27,6 +27,56 @@
     },
     "wired_projected_gb": {
       "type": "number"
+    },
+    "physical_memory_gb": {
+      "type": "number"
+    },
+    "anonymous_gb": {
+      "type": "number"
+    },
+    "compressor_gb": {
+      "type": "number"
+    },
+    "compressor_pct_source": {
+      "enum": [
+        "segments",
+        "pages",
+        "none"
+      ]
+    },
+    "effective_committed_gb": {
+      "type": "number"
+    },
+    "pool_cap_gb": {
+      "type": "number"
+    },
+    "headroom_gb": {
+      "type": "number"
+    },
+    "swapins_per_sec": {
+      "type": "number"
+    },
+    "swapouts_per_sec": {
+      "type": "number"
+    },
+    "swapfile_count": {
+      "type": "integer"
+    },
+    "vm_pressure": {
+      "enum": [
+        "NORMAL",
+        "WARN",
+        "CRITICAL",
+        "UNKNOWN"
+      ]
+    },
+    "vm_pressure_level": {
+      "enum": [
+        0,
+        1,
+        2,
+        4
+      ]
     }
   }
 }
