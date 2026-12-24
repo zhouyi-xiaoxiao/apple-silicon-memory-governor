@@ -99,10 +99,10 @@ class TerminateIdentityTests(SafetyCase):
                            "print('ready', flush=True); time.sleep(300)", stdout=subprocess.PIPE)
         self.assertEqual(child.stdout.readline(), b"ready\n")
         row = self.row(child.pid)
-        for later, expected in ((False, True), (None, False)):
+        for later in (False, None):
             with patch(MOD + ".signals.verified_lstart", side_effect=[True, later]), \
                     patch(MOD + ".signals._has_exited", return_value=False):
-                self.assertIs(signals.terminate_worker(row, self.cfg), expected)
+                self.assertTrue(signals.terminate_worker(row, self.cfg))  # it did get SIGTERM
             self.assertIsNone(child.poll())
         self.assertTrue(signals.terminate_worker(row, self.cfg))  # unchanged identity: escalates
         self.assertEqual(child.wait(timeout=90), -signal.SIGKILL)
@@ -139,6 +139,22 @@ class KillOrderTests(SafetyCase):
             self.assertEqual(self.would_kill([stranger, busy], {900001: dict(record)}), 900002)
             self.assertEqual(self.would_kill([stranger], {900001: dict(record)}),
                              900001 if size >= self.cfg.min_worker_rss_gb else None)
+
+
+    def test_the_kill_cooldown_holds_when_ps_cannot_tell_whether_the_worker_has_gone(self):
+        """Or the next process would be terminated before the first has given back its memory."""
+        child = self.spawn("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                           "print('ready', flush=True); time.sleep(300)", stdout=subprocess.PIPE)
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        row, controller = self.row(child.pid), GuardController(red_streak=2)
+        sample = {"telemetry_valid": True, "compressor_segment_pct": 91.0, "swap_used_gb": 0.0}
+        with patch(MOD + ".signals.find_batch_workers", return_value=[row]), \
+                patch(MOD + ".signals.verified_lstart", side_effect=[True, None]), \
+                patch(MOD + ".signals._has_exited", return_value=False):
+            first, second = (signals.guard_step(self.cfg, sample, controller, {}, dry_run=False) for _ in range(2))
+        self.assertEqual(first.get("killed_pid"), child.pid)
+        self.assertFalse(second["kill"])
+        self.assertIsNone(child.poll())
 
 
 class StrandedGroupTests(SafetyCase):

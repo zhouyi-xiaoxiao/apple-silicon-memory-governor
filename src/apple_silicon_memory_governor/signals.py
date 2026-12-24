@@ -369,6 +369,7 @@ def terminate_worker(worker: dict[str, Any], cfg: GovernorConfig,
 
     The start time is checked before the first signal and again before
     ``SIGKILL``: a PID can be reused while the snapshot is being ranked.
+    Returns whether ``SIGTERM`` was sent, or the worker was gone by then.
     """
     pid, pgid = int(worker["pid"]), int(worker.get("pgid", worker["pid"]))
     start_time = normalize_lstart(worker.get("start_time", ""))
@@ -396,16 +397,12 @@ def terminate_worker(worker: dict[str, Any], cfg: GovernorConfig,
         if _has_exited(pid):
             return True
         time.sleep(0.1)
-    identity = verified_lstart(pid, start_time)
-    if identity is not True:
-        return identity is False  # gone, or not provably ours: do not escalate
-    try:
-        send(signal.SIGKILL)
-        return True
-    except ProcessLookupError:
-        return True
-    except OSError:
-        return _has_exited(pid)
+    if verified_lstart(pid, start_time) is True:  # else gone, or not provably ours
+        try:
+            send(signal.SIGKILL)
+        except OSError:
+            pass
+    return True
 
 
 def resume_all_paused(cfg: GovernorConfig,
