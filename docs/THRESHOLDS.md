@@ -31,7 +31,7 @@ GB in this project means GiB (1024³ bytes).
 
 **Smallest worker = memory / 8, between 1.5 and 4 GB.** Pausing something smaller frees too little to matter and widens the set of processes that can be hit.
 
-**Disk.** Swap files need free space. If swap in use plus free space on the swap volume cannot hold the kill line, the lines drop to 90 % of what fits, but never below a quarter of their default, and always need kernel pressure. This is read once, when the command starts.
+**Disk.** Swap files need free space. If swap in use plus free space on the swap volume cannot hold the kill line, the lines drop to 90 % of what fits, but never below a quarter of their default, and the rules for smaller Macs apply at any size: swap lines need kernel pressure, and a swap-in storm can pause a worker. On a 128 GB Mac that happens when less than about 78 GB is available. This is read once, when the command starts.
 
 **128 GB (in fact 83 GB and up) follows the 0.1.1 rules.** `tests/test_thresholds.py` replays a grid of samples and random walks through a frozen copy of the 0.1.1 rules and requires identical decisions. A storm is reported there (`swap_storm`) but does not pause anything.
 
@@ -41,7 +41,7 @@ Only the 16 GB and 128 GB Macs above were read, and neither was out of memory at
 
 ## Changing a value
 
-Every number can be set in a JSON file (`~/.config/apple-silicon-memory-governor/config.json`, or `--config`, or `ASMG_CONFIG`) or with an environment variable: `ASMG_` plus the upper-case name. Order: environment, then file, then derived default.
+Every threshold and time limit listed below can be set in a JSON file (`~/.config/apple-silicon-memory-governor/config.json`, or `--config`, or `ASMG_CONFIG`) or with an environment variable: `ASMG_` plus the upper-case name. Order: environment, then file, then derived default.
 
 | Name | Meaning |
 | --- | --- |
@@ -55,6 +55,8 @@ Every number can be set in a JSON file (`~/.config/apple-silicon-memory-governor
 | `min_worker_rss_gb` | smallest process considered |
 | `max_pause_sec`, `pause_cooldown_sec`, `resume_cooldown_sec`, `kill_cooldown_sec`, `term_grace_sec` | timing |
 | `pause_climb_seg_delta`, `pause_climb_swap_delta` | how much worse it must get before a second worker is paused |
+
+Two numbers are fixed: the guard waits for three samples in a row before it acts, unless the table says otherwise, and after a resume it pauses nobody for five seconds.
 
 If you change the pause or kill line of a group, the others move only when they would otherwise be out of order. A resume line at or above its pause line is an error, and so are other contradictions, wrong types and unknown names in the file (exit code 2). `ASMG_*` variables with unknown names are ignored. The file may also contain `state_dir`, and `protected_basenames` / `protected_arg_substrings`, which add to the built-in lists.
 

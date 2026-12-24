@@ -22,6 +22,7 @@ from apple_silicon_memory_governor.config import GovernorConfig
 from apple_silicon_memory_governor.policy import GuardController
 
 HISTORIES, STEPS = 150, 60
+COOLDOWN = 20.0  # kill_cooldown_sec
 ME = os.getuid()
 SHELL, APP, TRAINER = "/bin/bash", "/Applications/Tool.app/Contents/MacOS/Tool", "/opt/bin/trainer"
 
@@ -43,6 +44,7 @@ class World:
         self.disk_full = self.random.choice([0, 0.2])
         self.disk_stalls, self.stalled, self.late_write = self.random.choice([0, 0.3]), False, None
         self.guard_dies = self.random.choice([0, 0, 0.01])  # at each call it makes
+        self.last_sigterm = float("-inf")  # from the guard that runs now
         for _ in range(4):
             self.start_job()
 
@@ -94,7 +96,8 @@ class World:
 
     def ps(self, command, env, **_kwargs):
         self.maybe_kill_the_guard()
-        if self.random.random() < self.ps_silent:
+        exiting = self.tick - self.last_sigterm < 6.0  # a large process gives back its memory: all is slow
+        if self.random.random() < (0.5 if exiting and self.ps_silent else self.ps_silent):
             raise subprocess.TimeoutExpired(command, 2.0)
         utc = env.get("TZ") == "UTC0"
         if command[1] == "-axo":
@@ -112,6 +115,10 @@ class World:
             return
         if process["uid"] != ME or process["name"] != TRAINER:
             self.broken_rules.append(f"signal {signum} to a protected process")
+        if signum == signal.SIGTERM:  # a group gets it all at once
+            if 0 < self.tick - self.last_sigterm < COOLDOWN:
+                self.broken_rules.append("terminated a second worker during the cooldown")
+            self.last_sigterm = self.tick
         if signum == signal.SIGSTOP:
             if all(record["pgid"] != process["pgid"] for record in self.disk.values()):
                 self.broken_rules.append("stopped without a record on disk")
@@ -179,7 +186,7 @@ class RandomHistoryTests(unittest.TestCase):
         """What run_guard does first. The new guard may be killed as well."""
         if world.random.random() < 0.5:
             world.late_write_arrives()
-        world.late_write = None
+        world.late_write, world.last_sigterm = None, float("-inf")
         while True:
             paused = copy.deepcopy(world.disk)
             controller = GuardController(records_outdated=bool(paused))
@@ -191,11 +198,13 @@ class RandomHistoryTests(unittest.TestCase):
 
     def live(self, world, seen):
         controller, paused = self.start_guard(world)
+        compressor = 10.0
         for _ in range(STEPS):
             world.happen()
             world.tick += 1.5
             world.now += world.random.choice([1.5] * 20 + [400.0, -3600.0])
-            compressor = world.random.choice([10.0] * 7 + [85.0] * 7 + [91.0] * 5 + [95.0])
+            if world.random.random() < 0.5:  # else it stays as it is
+                compressor = world.random.choice([10.0] * 7 + [85.0] * 7 + [91.0] * 5 + [95.0])
             sample = {"telemetry_valid": world.random.random() > 0.05, "vm_pressure_level": 4,
                       "compressor_segment_pct": compressor, "swap_used_gb": 0.0}
             world.stalled = world.random.random() < world.disk_stalls
