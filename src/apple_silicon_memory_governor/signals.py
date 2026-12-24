@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import time
+from functools import partial
 from typing import Any, Callable, Iterable, Optional
 
 from .config import GovernorConfig
@@ -34,6 +35,9 @@ _PS_LEADING_FIELDS = 7  # pid ppid pgid uid state rss etime
 RESUMED = "resumed"
 GONE = "gone"
 RETRY = "retry"
+
+#: Writes the pause records and returns True once they are on disk.
+Save = Callable[[dict[int, dict[str, Any]]], bool]
 
 
 def _ps(args: list[str], local_time: bool = False) -> bytes:
@@ -276,12 +280,13 @@ def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
 
 def pause_worker(worker: dict[str, Any], cfg: GovernorConfig,
                  paused: Optional[dict[int, dict[str, Any]]] = None,
-                 reason: str = "pressure") -> Optional[dict[str, Any]]:
+                 reason: str = "pressure", save: Optional[Save] = None) -> Optional[dict[str, Any]]:
     """Write the pause record, then stop the process (group if safe).
 
     Returns the record on success and ``None`` when nothing was stopped.
     ``paused`` is the caller's in-memory state and is updated in place.
     """
+    save = save or partial(save_paused_state, cfg)
     state = paused if paused is not None else load_paused_state(cfg)
     pid, pgid = int(worker["pid"]), int(worker.get("pgid", worker["pid"]))
     start_time = normalize_lstart(worker.get("start_time", ""))
@@ -292,7 +297,10 @@ def pause_worker(worker: dict[str, Any], cfg: GovernorConfig,
     group = is_safe_group(pid, pgid, cfg)
     record = {"pid": pid, "pgid": pgid, "start_time": start_time,
               "paused_at": time.time(), "reason": reason, "group_stopped": group}
-    if not save_paused_state(cfg, {**state, pid: record}):
+    if not save({**state, pid: record}):
+        return None
+    if verified_lstart(pid, start_time) is not True:  # the write can take seconds
+        save(state)
         return None
     # Known in memory before the signal as well: an exit handler can run right
     # after SIGSTOP, and it resumes only what it finds here.
@@ -304,7 +312,7 @@ def pause_worker(worker: dict[str, Any], cfg: GovernorConfig,
             os.kill(pid, signal.SIGSTOP)
     except OSError:
         state.pop(pid, None)
-        save_paused_state(cfg, state)
+        save(state)
         return None
     return record
 
@@ -465,7 +473,7 @@ def _paused_at(record: dict[str, Any]) -> float:
 
 def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any,
                    state: dict[int, dict[str, Any]], dry_run: bool,
-                   wall_now: float) -> dict[str, Any]:
+                   wall_now: float, save: Save) -> dict[str, Any]:
     result: dict[str, Any] = {}
     zone_now = evaluate_zone(metrics, cfg)
     resumed: list[int] = []
@@ -487,7 +495,6 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
             controller.note_resume()
         if outcome != RETRY:
             state.pop(pid, None)
-            save_paused_state(cfg, state)
 
     decision = controller.step(metrics, cfg, paused_count=len(state))
     result.update(decision)
@@ -508,7 +515,6 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
                 record = state.get(victim["pid"])
                 if record is not None and resume_one(victim["pid"], record, cfg, fail_open=True) != RETRY:
                     state.pop(victim["pid"], None)
-                    save_paused_state(cfg, state)
     elif decision.get("pause"):
         workers = find_batch_workers(cfg, exclude=state.keys())
         if workers:
@@ -518,9 +524,11 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
             if dry_run:
                 result["would_pause_pid"] = victim["pid"]
                 controller.note_pause(seg=seg, swap=swap)
-            elif pause_worker(victim, cfg, state) is not None:
+            elif pause_worker(victim, cfg, state, save=save) is not None:
                 result["paused_pid"] = victim["pid"]
                 controller.note_pause(seg=seg, swap=swap)
+            else:
+                controller.records_outdated = True  # its record may still get to the disk
 
     if decision.get("resume") and state and not dry_run:
         # One worker per tick, oldest pause first, so pressure can be re-read
@@ -532,7 +540,6 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
             controller.note_resume()
         if outcome != RETRY:
             state.pop(pid, None)
-            save_paused_state(cfg, state)
 
     result["resumed_pids"] = resumed
     result["resumed"] = len(resumed)
@@ -542,24 +549,33 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
 
 def guard_step(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any,
                paused: Optional[dict[int, dict[str, Any]]] = None,
-               dry_run: bool = True, now: Optional[float] = None) -> dict[str, Any]:
+               dry_run: bool = True, now: Optional[float] = None,
+               save: Optional[Save] = None) -> dict[str, Any]:
     """Execute one fault-isolated guard step, with optional real signals.
 
     ``paused`` is the live in-memory pause state (mutated in place). Five
     consecutive failing steps mark the guard degraded and resume everything.
+    ``save`` replaces ``save_paused_state``.
     """
+    save = save or partial(save_paused_state, cfg)
     state = paused if paused is not None else load_paused_state(cfg)
+    recorded = set(state)
     wall_now = time.time() if now is None else now
     try:
-        result = _guard_actions(cfg, metrics, controller, state, dry_run, wall_now)
+        result = _guard_actions(cfg, metrics, controller, state, dry_run, wall_now, save)
+        controller.errors = 0
+        controller.guard_degraded = False
     except Exception as exc:  # fail open: a broken guard must not strand workers
         controller.errors += 1
         controller.guard_degraded = controller.errors >= 5
         result = {"error": True, "error_type": type(exc).__name__,
                   "guard_degraded": controller.guard_degraded}
         if controller.guard_degraded and not dry_run:
-            result["resumed"] = resume_all_paused(cfg, state, fail_open=True)
-        return result
-    controller.errors = 0
-    controller.guard_degraded = False
+            result["resumed"] = resume_all_paused(cfg, state, fail_open=True, save=False)
+    # Old records go after all signals are out, because the disk can be slow. One
+    # that stays behind does no harm: its worker is told once more to go on.
+    if recorded - set(state):
+        controller.records_outdated = True
+    if controller.records_outdated:
+        controller.records_outdated = not save(state)
     return result

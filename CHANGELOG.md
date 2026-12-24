@@ -29,7 +29,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 
 - `--need-gb` was ignored.
 - `selftest` printed `true` without testing anything.
-- A reused PID could be terminated in place of the worker it once belonged to; the start time is now checked before `SIGTERM` and before `SIGKILL`.
+- A reused PID could be terminated in place of the worker it once belonged to; the start time is now checked before `SIGTERM` and before `SIGKILL`. It is also checked again between writing the pause record and `SIGSTOP`, because the write can take seconds.
 - A lease left behind by a killed `governed-run` could mark an unrelated process as a worker.
 - If a paused worker was killed, from outside or by the guard, the other members of its process group could stay stopped for good.
 - If the time zone changed while a worker was paused, or `asmg resume-all` ran with another `TZ`, the worker was taken for a stranger, its record was dropped and it stayed stopped.
@@ -37,6 +37,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 - A pause record file that could not be read for a moment was treated as corrupt and moved aside, and the workers in it stayed stopped. This is now an error, and the file stays where it is.
 - If the guard was told to exit in the instant after it had paused a worker, that worker stayed stopped and its record was lost.
 - A guard whose output nobody read, as in `asmg guard --apply | less` or after Ctrl-S in the terminal, hung in the middle of its loop, and what it had paused stayed stopped. It now drops those lines and goes on.
+- The guard wrote its status file before every decision and waited for the disk. On an overloaded M5 Max renaming one small file took up to 343 s, and until then the guard neither paused, resumed nor terminated anything. A thread now writes the status file and the history. While the disk is stalled, the guard drops samples and pauses nothing, but still resumes and terminates.
 - Two guards with `--apply` could overwrite each other's pause records and leave a worker stopped. The second one now exits with code 3. `asmg resume-all` no longer rewrites the records of a running guard either.
 - The GPU probe looked for the wrong registry entry and fell back to dumping the whole I/O registry on every sample, which took 1.6 to 2.5 s on an M5 Max against a 2 s limit. It now asks the accelerator directly (0.03 to 0.08 s).
 - `sysctl` values were matched by position, so a name unknown to an older macOS shifted all the following ones.

@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_memory_governor import cli, signals
+from apple_silicon_memory_governor import cli, signals, state
 from apple_silicon_memory_governor.config import GovernorConfig
 from apple_silicon_memory_governor.policy import GuardController
 from apple_silicon_memory_governor.state import (
@@ -66,9 +66,11 @@ class ChildCase(unittest.TestCase):
         # run must not decide whether the child counts as protected.
         self.cfg = GovernorConfig(state_dir=Path(self._tmp.name), protected_arg_substrings=(),
                                   resume_cooldown_sec=0.0)
-        patience = patch.object(signals, "PS_TIMEOUT_SEC", 60.0)  # a busy test machine is not the subject
-        patience.start()
-        self.addCleanup(patience.stop)
+        for module, limit in ((signals, "PS_TIMEOUT_SEC"), (state, "STATUS_PATIENCE_SEC"),
+                              (state, "RECORD_PATIENCE_SEC")):
+            patience = patch.object(module, limit, 900.0)  # a busy test machine is not the subject
+            patience.start()
+            self.addCleanup(patience.stop)
 
     def spawn(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
@@ -521,11 +523,18 @@ class GuardLoopTests(ChildCase):
         child = self.spawn()
         self.assertIsNotNone(signals.pause_worker(self.row(child.pid), self.cfg, {}))
         self.assertTrue(wait_for(lambda: is_stopped(child.pid)))
+        on_disk = []
+
+        def telemetry(*_a, **_k):
+            on_disk.append(load_paused_state(self.cfg))
+            return metrics()
+
         with patch("signal.signal"), patch("builtins.print"), \
-                patch(MOD + ".cli.read_vm_telemetry", side_effect=lambda *a, **k: metrics()), \
+                patch(MOD + ".cli.read_vm_telemetry", side_effect=telemetry), \
                 patch(MOD + ".signals.find_batch_workers", return_value=[]):
-            cli.run_guard(self.cfg, apply=True, interval=0.05, iterations=1)
+            cli.run_guard(self.cfg, apply=True, interval=0.05, iterations=2)
         self.assertTrue(wait_for(lambda: not is_stopped(child.pid)))
+        self.assertEqual(on_disk[1], {})
         self.assertEqual(load_paused_state(self.cfg), {})
 
 
@@ -543,14 +552,17 @@ def cli_parse(argv):
 
 
 DRIVER = r"""
+import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 from apple_silicon_memory_governor import cli, signals
 from apple_silicon_memory_governor.config import GovernorConfig
 
 signals.PS_TIMEOUT_SEC = 60.0
-target, state_dir = int(sys.argv[1]), sys.argv[2]
+target, state_dir, stalled = int(sys.argv[1]), sys.argv[2], "stalled" in sys.argv
+rename = os.replace
 cfg = GovernorConfig(state_dir=Path(state_dir), protected_arg_substrings=())
 
 def only(cfg, exclude=(), include_stopped=False, paused=None):
@@ -563,8 +575,14 @@ def hot(*_a, **_k):
     return {"telemetry_valid": True, "compressor_segment_pct": 85.0, "swap_used_gb": 0.0,
             "wired_projected_gb": 0.0, "disk_free_gb": 500.0}
 
+def replace(source, target):
+    if stalled and str(target).endswith("live_memory.json") and cfg.path("paused_state.json").exists():
+        time.sleep(3600)
+    rename(source, target)
+
 with patch("apple_silicon_memory_governor.signals.find_batch_workers", side_effect=only), \
-        patch("apple_silicon_memory_governor.cli.read_vm_telemetry", side_effect=hot):
+        patch("apple_silicon_memory_governor.cli.read_vm_telemetry", side_effect=hot), \
+        patch("os.replace", side_effect=replace):
     raise SystemExit(cli.run_guard(cfg, apply=True, interval=0.05, iterations=0))
 """
 
@@ -572,20 +590,20 @@ with patch("apple_silicon_memory_governor.signals.find_batch_workers", side_effe
 class SignalExitRecoveryTests(ChildCase):
     """A real guard process that is signalled must release what it paused."""
 
-    def _run(self, signum):
+    def _run(self, signum, *options):
         child = self.spawn()
         guard = subprocess.Popen(
-            [sys.executable, "-c", DRIVER, str(child.pid), str(self.cfg.state_dir)],
+            [sys.executable, "-c", DRIVER, str(child.pid), str(self.cfg.state_dir), *options],
             env={**os.environ, "PYTHONPATH": SRC}, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE)
-        try:
-            paused = wait_for(lambda: is_stopped(child.pid) or guard.poll() is not None, timeout=120)
+        try:  # the limits are long because a rename can take minutes on a busy disk
+            paused = wait_for(lambda: is_stopped(child.pid) or guard.poll() is not None, timeout=900)
             if guard.poll() is not None:
                 self.fail("guard exited early: " + guard.stderr.read().decode("utf-8", "replace"))
             self.assertTrue(paused)
             self.assertIn(child.pid, load_paused_state(self.cfg))
             guard.send_signal(signum)
-            code = guard.wait(timeout=120)
+            code = guard.wait(timeout=900)
         finally:
             if guard.poll() is None:
                 guard.kill()
@@ -607,6 +625,9 @@ class SignalExitRecoveryTests(ChildCase):
 
     def test_sigquit(self):
         self._run(signal.SIGQUIT)
+
+    def test_sigterm_while_the_disk_stalls(self):
+        self._run(signal.SIGTERM, "stalled")
 
 
 if __name__ == "__main__":

@@ -2,17 +2,19 @@
 
 Every signal in this file goes to processes the test started itself.
 """
+import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_memory_governor import cli, signals
+from apple_silicon_memory_governor import cli, signals, state
 from apple_silicon_memory_governor.config import GovernorConfig
 from apple_silicon_memory_governor.policy import GuardController
 from apple_silicon_memory_governor.state import atomic_write_json, load_paused_state
@@ -20,6 +22,7 @@ from apple_silicon_memory_governor.state import atomic_write_json, load_paused_s
 MOD = "apple_silicon_memory_governor"
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 OTHER_TIME = "Thu Jan 1 00:00:00 1970"
+ORANGE = {"telemetry_valid": True, "compressor_segment_pct": 85.0, "swap_used_gb": 0.0}
 
 # A leader that starts one child in its own group, prints its PID and sleeps.
 FAMILY = ("import subprocess, sys, time; "
@@ -54,9 +57,11 @@ class SafetyCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.cfg = GovernorConfig(physical_memory_gb=16, state_dir=Path(self._tmp.name),
                                   protected_arg_substrings=(), term_grace_sec=0.3)
-        patience = patch.object(signals, "PS_TIMEOUT_SEC", 60.0)  # a busy test machine is not the subject
-        patience.start()
-        self.addCleanup(patience.stop)
+        for module, limit in ((signals, "PS_TIMEOUT_SEC"), (state, "STATUS_PATIENCE_SEC"),
+                              (state, "RECORD_PATIENCE_SEC")):
+            patience = patch.object(module, limit, 900.0)  # a busy test machine is not the subject
+            patience.start()
+            self.addCleanup(patience.stop)
 
     def spawn(self, code="import time; time.sleep(300)", **kwargs):
         child = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, **kwargs)
@@ -230,10 +235,110 @@ class TimeLimitTests(SafetyCase):
              "--state-dir", self._tmp.name], env={**os.environ, "PYTHONPATH": SRC}, stdout=writer)
         os.close(writer)
         try:
-            self.assertEqual(guard.wait(timeout=90), 0)
+            self.assertEqual(guard.wait(timeout=900), 0)  # it ends once the disk lets go of it
         finally:
             guard.kill()
             guard.wait()
+
+
+class StalledDiskTests(SafetyCase):
+    """On an overloaded Mac one rename took 343 s, while ps answered and files could be read."""
+
+    def setUp(self):
+        super().setUp()
+        self.disk_works, self.waited_for = threading.Event(), []
+        self.disk_works.set()
+        self.threads, rename = set(threading.enumerate()), os.replace
+
+        def replace(source, target):
+            if threading.current_thread() is not threading.main_thread():
+                self.disk_works.wait(120.0)
+            elif not self.disk_works.is_set():
+                self.waited_for.append(Path(target).name)  # here a guard would hang
+            rename(source, target)
+
+        stall = patch("os.replace", side_effect=replace)
+        stall.start()
+        self.addCleanup(stall.stop)
+        self.addCleanup(self.disk_recovers)
+
+    def disk_recovers(self):
+        self.disk_works.set()
+        for thread in set(threading.enumerate()) - self.threads:
+            thread.join(900.0)
+
+    def test_a_guard_goes_on_but_pauses_nobody_until_the_disk_is_back(self):
+        class Paused(Exception):
+            pass
+
+        left_over, worker = self.spawn(), self.spawn()
+        signals.pause_worker(self.row(left_over.pid), self.cfg, {})  # by a guard that was killed
+        self.assertTrue(wait_for(lambda: state_of(left_over.pid).startswith("T")))
+        row, reports = self.row(worker.pid), []
+
+        def report(step):
+            reports.append(step)
+            self.assertEqual(self.waited_for, [])
+            if len(reports) == 2:
+                self.assertTrue(wait_for(lambda: not state_of(left_over.pid).startswith("T")))
+            if len(reports) <= 7:
+                self.assertFalse(state_of(worker.pid).startswith("T"))
+            if len(reports) == 7:
+                state.RECORD_PATIENCE_SEC = 900.0
+                self.disk_works.set()
+            if "paused_pid" in step:
+                raise Paused
+
+        self.disk_works.clear()
+        with patch("signal.signal"), patch(MOD + ".cli._report", side_effect=report), \
+                patch(MOD + ".cli.read_vm_telemetry", side_effect=lambda *_args, **_kwargs: dict(ORANGE)), \
+                patch(MOD + ".signals.find_batch_workers", return_value=[row]), \
+                patch.object(state, "STATUS_PATIENCE_SEC", 0.1), \
+                patch.object(state, "RECORD_PATIENCE_SEC", 0.5), self.assertRaises(Paused):
+            cli.run_guard(self.cfg, apply=True, interval=0.05)
+        self.assertEqual(reports[0], {"startup_reconcile_resumed": 1})
+        self.assertTrue(all(step["pause"] for step in reports[3:7]))  # it would have paused
+        self.assertTrue(all(step["disk_stalled"] for step in reports[2:7]))
+        self.assertEqual(reports[-1]["paused_pid"], worker.pid)
+        self.assertTrue(wait_for(lambda: not state_of(worker.pid).startswith("T")))
+        self.assertEqual(load_paused_state(self.cfg), {})
+
+    def test_a_late_record_never_replaces_a_newer_one(self):
+        files, first, second = state.GuardFiles(self.cfg), {1: {"pid": 1}}, {2: {"pid": 2}}
+        self.disk_works.clear()
+        with patch.object(state, "RECORD_PATIENCE_SEC", 0.1):
+            self.assertFalse(files.save_paused(first))
+            first.clear()  # the write still has the records it was given
+            self.assertFalse(files.save_paused(second))
+        self.assertEqual(len(set(threading.enumerate()) - self.threads), 1)  # the second did not start
+        self.disk_recovers()
+        self.assertEqual(list(load_paused_state(self.cfg)), [1])
+        self.assertTrue(files.save_paused(second))
+        self.assertEqual(list(load_paused_state(self.cfg)), [2])
+
+    def test_every_sample_of_a_short_run_is_on_disk_when_it_ends(self):
+        with patch(MOD + ".cli.guard_step", return_value={}), patch("builtins.print"), \
+                patch(MOD + ".cli.read_vm_telemetry", side_effect=lambda *_args, **_kwargs: dict(ORANGE)):
+            cli.run_guard(self.cfg, interval=0.0, iterations=3)
+        live = json.loads(self.cfg.path("live_memory.json").read_text(encoding="utf-8"))
+        rows = self.cfg.path("telemetry-history.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual((live["sample_seq"], len(rows)), (3, 3))
+
+    def test_everybody_is_awake_before_the_record_file_is_written(self):
+        workers = {pid: {"pid": pid, "paused_at": float(pid)} for pid in (1, 2, 3)}
+        in_time, too_late, events = 4.0, 1000.0, []
+
+        def step(now, controller):
+            signals.guard_step(self.cfg, {"telemetry_valid": False}, controller, dict(workers), dry_run=False, now=now)
+
+        with patch(MOD + ".signals.resume_one", side_effect=lambda pid, *_args, **_kwargs: events.append(pid)), \
+                patch(MOD + ".signals.save_paused_state", side_effect=lambda _cfg, left: events.append(left) or True):
+            signals.resume_all_paused(self.cfg, dict(workers))
+            step(too_late, GuardController())
+            with patch.object(GuardController, "step", side_effect=RuntimeError):
+                step(too_late, GuardController())
+                step(in_time, GuardController(errors=4))  # the fifth in a row
+        self.assertEqual(events, [1, 2, 3, {}] * 4)
 
 
 class TimeZoneTests(SafetyCase):
@@ -327,6 +432,23 @@ class InterruptedPauseTests(SafetyCase):
             signals.pause_worker(row, self.cfg, paused)
         self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
         self.assertEqual(load_paused_state(self.cfg), {})
+
+    def test_a_pid_that_changed_hands_while_the_record_was_written_is_not_stopped(self):
+        """The disk may take seconds. A stranger stopped now would never be recognised again."""
+        child, paused, on_disk = self.spawn(), {}, []
+        row = self.row(child.pid)
+
+        def slow_save(records):
+            on_disk.append(dict(records))
+            identity.return_value = False
+            return True
+
+        with patch(MOD + ".signals.verified_lstart", return_value=True) as identity, \
+                patch("os.killpg") as killpg, patch("os.kill") as kill:
+            self.assertIsNone(signals.pause_worker(row, self.cfg, paused, save=slow_save))
+        killpg.assert_not_called()
+        kill.assert_not_called()
+        self.assertEqual((paused, on_disk[-1]), ({}, {}))
 
     def test_a_failed_sigstop_leaves_no_record(self):
         child, paused = self.spawn(), {}

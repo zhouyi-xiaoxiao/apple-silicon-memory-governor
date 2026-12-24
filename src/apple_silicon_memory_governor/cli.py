@@ -18,7 +18,7 @@ from .probes import read_vm_telemetry
 from .selftest import run_selftest
 from .signals import (acquire_guard_lock, guard_step, install_fail_open_handlers,
                       resume_all_paused)
-from .state import append_history, load_autotune, load_paused_state, publish_live_memory
+from .state import GuardFiles, load_autotune, load_paused_state
 
 EXIT_REFUSED = 1
 EXIT_USAGE = 2
@@ -73,6 +73,8 @@ def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
     guard left stopped is resumed before the first sample.
     """
     controller = GuardController()
+    cfg.ensure_state_dir()
+    files = GuardFiles(cfg)
     lock_fd: Optional[int] = None
     if apply:
         lock_fd = acquire_guard_lock(cfg)
@@ -82,14 +84,15 @@ def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
             return EXIT_ALREADY_RUNNING
     paused = load_paused_state(cfg) if apply else {}
 
-    def release() -> int:
-        return resume_all_paused(cfg, paused, fail_open=True)
+    def release(save: bool = True) -> int:
+        return resume_all_paused(cfg, paused, fail_open=True, save=save)
 
     if apply:
         install_fail_open_handlers(release)
         atexit.register(release)
         if paused:
-            _report({"startup_reconcile_resumed": release()})
+            _report({"startup_reconcile_resumed": release(save=False)})
+            controller.records_outdated = True  # the first step brings them up to date
     sequence = 0
     try:
         while iterations <= 0 or sequence < iterations:
@@ -97,10 +100,12 @@ def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
             metrics = read_vm_telemetry(0.0, cfg=cfg)
             metrics["sample_seq"] = sequence
             metrics["pressure_zone"] = evaluate_zone(metrics, cfg)
-            cfg.ensure_state_dir()
-            publish_live_memory(metrics, cfg, {"paused_pids": sorted(paused)})
-            append_history(cfg, metrics)
-            _report(guard_step(cfg, metrics, controller, paused=paused, dry_run=not apply))
+            in_time = files.write_status(metrics, sorted(paused))
+            step = guard_step(cfg, metrics, controller, paused=paused, dry_run=not apply,
+                              save=files.save_paused)
+            if not in_time:
+                step["disk_stalled"] = True
+            _report(step)
             if iterations <= 0 or sequence < iterations:
                 time.sleep(max(0.05, interval))
     finally:
@@ -109,6 +114,7 @@ def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
             atexit.unregister(release)
             if lock_fd is not None:
                 os.close(lock_fd)
+        files.close()
     return 0
 
 

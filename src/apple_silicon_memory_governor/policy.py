@@ -86,6 +86,7 @@ class GuardController:
     guard_degraded: bool = False
     errors: int = 0
     paused_count: int = 0
+    records_outdated: bool = False  # the pause records on disk
 
     def step(self, metrics: dict[str, Any], cfg: GovernorConfig,
              now: float | None = None,

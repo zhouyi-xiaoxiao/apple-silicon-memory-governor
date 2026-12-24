@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_memory_governor import cli, selftest
+from apple_silicon_memory_governor import cli, selftest, signals
 from apple_silicon_memory_governor.config import GovernorConfig
 
 MOD = "apple_silicon_memory_governor.selftest"
@@ -27,6 +27,9 @@ PASS = {"name": "pause_resume", "status": "ok", "detail": ""}
 class SelftestTests(unittest.TestCase):
     def setUp(self):
         self.cfg = GovernorConfig(physical_memory_gb=16, state_dir=Path(tempfile.gettempdir()) / "asmg-unused")
+        patience = patch.object(signals, "PS_TIMEOUT_SEC", 900.0)  # a busy test machine is not the subject
+        patience.start()
+        self.addCleanup(patience.stop)
 
     def run_with(self, vm=GOOD_VM, kernel=GOOD_KERNEL, gpu=GOOD_GPU, volume=Path("/"), pause=PASS,
                  footprint=0.02, platform="darwin"):

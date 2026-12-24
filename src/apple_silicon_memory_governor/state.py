@@ -1,15 +1,22 @@
 """Durable state, leases, history, and crash-safe publication."""
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .config import GovernorConfig
+
+#: How long a running guard waits for the disk: for the status of its last
+#: sample, then for a pause record.
+STATUS_PATIENCE_SEC = 1.0
+RECORD_PATIENCE_SEC = 15.0
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -189,6 +196,75 @@ def append_history(cfg: GovernorConfig, telemetry: dict[str, Any], event: str = 
         return True
     except OSError:
         return False
+
+
+class _Writer:
+    """Does one write at a time in a thread, so that the guard can go on without it."""
+
+    def __init__(self) -> None:
+        self._thread: Optional[threading.Thread] = None
+
+    def ended(self, patience: float) -> bool:
+        """Give the write that was started last a moment to end."""
+        if self._thread is not None:
+            self._thread.join(patience)
+            if self._thread.is_alive():
+                return False
+            self._thread = None
+        return True
+
+    def start(self, write: Callable[[], Any]) -> bool:
+        """Start a write, but never while an older one could still end after it."""
+        if not self.ended(0.0):
+            return False
+        thread = threading.Thread(target=write, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no more threads to be had
+            return False
+        self._thread = thread
+        return True
+
+
+class GuardFiles:
+    """The files a running guard writes, without waiting for a stalled disk.
+
+    Renaming one small file took up to 343 s on an overloaded Mac. A guard
+    that waits for that neither resumes nor terminates anything.
+    """
+
+    def __init__(self, cfg: GovernorConfig) -> None:
+        self._cfg = cfg
+        self._status, self._records = _Writer(), _Writer()
+
+    def write_status(self, metrics: dict[str, Any], paused_pids: list[int]) -> bool:
+        """Start to write a sample, or drop it when the last one is still not on disk."""
+        sample = dict(metrics)
+
+        def write() -> None:
+            try:
+                self._cfg.ensure_state_dir()
+                publish_live_memory(sample, self._cfg, {"paused_pids": paused_pids})
+                append_history(self._cfg, sample)
+            except OSError:
+                pass  # these two are for people to read; the guard does not need them
+
+        return self._status.ended(STATUS_PATIENCE_SEC) and self._status.start(write)
+
+    def save_paused(self, paused: dict[int, dict[str, Any]]) -> bool:
+        """Like ``save_paused_state``, but also ``False`` if the disk takes too long.
+
+        The records may still get there later, though never after newer ones.
+        """
+        records, answer = copy.deepcopy(paused), []
+        if not self._records.start(lambda: answer.append(save_paused_state(self._cfg, records))):
+            return False
+        self._records.ended(RECORD_PATIENCE_SEC)
+        return answer == [True]
+
+    def close(self) -> None:
+        """Give the last sample a moment to reach the disk."""
+        self._status.ended(STATUS_PATIENCE_SEC)
 
 
 def read_active_leases(cfg: GovernorConfig) -> dict[str, Any]:

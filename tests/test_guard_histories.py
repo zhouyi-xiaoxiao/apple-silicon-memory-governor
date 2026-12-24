@@ -1,10 +1,11 @@
 """Random histories of a guard that acts, played against a made-up process table.
 
 No real process is signalled. ``ps`` misses its time limit, the disk refuses a
-write, the guard is killed in the middle of anything, workers die, PIDs are
-reused, the clock jumps and the time zone changes. Whatever happens, a process
-the guard stopped must be running again once a guard has started again, and no
-signal that can hurt may reach a process the guard has to leave alone.
+write or takes it minutes later, the guard is killed in the middle of anything,
+workers die, PIDs are reused, the clock jumps and the time zone changes. Whatever
+happens, a process the guard stopped must be running again once a guard has
+started again, and no signal that can hurt may reach a process the guard has to
+leave alone.
 """
 import copy
 import os
@@ -40,6 +41,7 @@ class World:
         self.now, self.tick = 1_800_000_000.0, 0.0
         self.ps_silent = self.random.choice([0, 0.1, 0.5])
         self.disk_full = self.random.choice([0, 0.2])
+        self.disk_stalls, self.stalled, self.late_write = self.random.choice([0, 0.3]), False, None
         self.guard_dies = self.random.choice([0, 0, 0.01])  # at each call it makes
         for _ in range(4):
             self.start_job()
@@ -139,13 +141,28 @@ class World:
         for process in members:
             self.deliver(process, signum)
 
-    def save(self, _cfg, records):
+    def write_and_wait(self, _cfg, records):
+        if self.stalled:
+            self.broken_rules.append("waited for a stalled disk")
+        return self.write_in_time(records)
+
+    def write_in_time(self, records):
+        """What GuardFiles.save_paused promises."""
         self.maybe_kill_the_guard()
+        if self.stalled:
+            if self.late_write is None:
+                self.late_write = copy.deepcopy(records)
+            return False
+        self.late_write_arrives()
         if self.random.random() < self.disk_full:
             return False
         self.disk = copy.deepcopy(records)
         self.maybe_kill_the_guard()
         return True
+
+    def late_write_arrives(self):
+        if self.late_write is not None:
+            self.disk, self.late_write = self.late_write, None
 
     def sleep(self, seconds):
         self.tick += max(seconds, 0.05)
@@ -160,11 +177,15 @@ class RandomHistoryTests(unittest.TestCase):
 
     def start_guard(self, world):
         """What run_guard does first. The new guard may be killed as well."""
+        if world.random.random() < 0.5:
+            world.late_write_arrives()
+        world.late_write = None
         while True:
             paused = copy.deepcopy(world.disk)
+            controller = GuardController(records_outdated=bool(paused))
             try:
-                signals.resume_all_paused(self.cfg, paused)
-                return GuardController(), paused
+                signals.resume_all_paused(self.cfg, paused, save=False)
+                return controller, paused
             except GuardKilled:
                 pass
 
@@ -177,8 +198,13 @@ class RandomHistoryTests(unittest.TestCase):
             compressor = world.random.choice([10.0] * 7 + [85.0] * 7 + [91.0] * 5 + [95.0])
             sample = {"telemetry_valid": world.random.random() > 0.05, "vm_pressure_level": 4,
                       "compressor_segment_pct": compressor, "swap_used_gb": 0.0}
+            world.stalled = world.random.random() < world.disk_stalls
+            if not world.stalled:
+                world.late_write_arrives()
+            seen["stalled"] += world.stalled
             try:
-                step = signals.guard_step(self.cfg, sample, controller, paused, dry_run=False, now=world.now)
+                step = signals.guard_step(self.cfg, sample, controller, paused, dry_run=False, now=world.now,
+                                          save=world.write_in_time)
             except GuardKilled:
                 seen["guard_killed"] += 1
                 controller, paused = self.start_guard(world)
@@ -189,6 +215,9 @@ class RandomHistoryTests(unittest.TestCase):
             if compressor < 90.0:
                 late = [r for r in paused.values() if not 0 <= world.now - r["paused_at"] < self.cfg.max_pause_sec]
                 self.assertEqual(late, [], "stopped for longer than max_pause_sec")
+            if not (world.stalled or world.disk_full):
+                self.assertEqual(set(world.disk), set(paused), "records on disk are out of date")
+        world.stalled = False
         try:
             signals.resume_all_paused(self.cfg, paused)  # its exit handler
         except GuardKilled:
@@ -196,12 +225,12 @@ class RandomHistoryTests(unittest.TestCase):
         self.start_guard(world)
 
     def test_nothing_stays_stopped_and_nothing_protected_is_hit(self):
-        seen = {"paused_pid": 0, "killed_pid": 0, "resumed": 0, "guard_killed": 0}
+        seen = {"paused_pid": 0, "killed_pid": 0, "resumed": 0, "guard_killed": 0, "stalled": 0}
         for seed in range(HISTORIES):
             world = World(seed)
             with self.subTest(seed=seed), patch.object(signals.subprocess, "run", world.ps), \
                     patch("os.kill", world.kill), patch("os.killpg", world.killpg), \
-                    patch.object(signals, "save_paused_state", world.save), \
+                    patch.object(signals, "save_paused_state", world.write_and_wait), \
                     patch.object(signals, "load_paused_state", lambda _cfg: copy.deepcopy(world.disk)), \
                     patch.object(signals, "read_active_leases", lambda _cfg: {"leases": world.leases}), \
                     patch.object(signals.time, "sleep", world.sleep), \
