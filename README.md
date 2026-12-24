@@ -178,7 +178,7 @@ A worker is a process of yours that was started with `governed-run`, or that use
 - **One guard at a time.** A second `asmg guard --apply` on the same state directory exits with code 3.
 - **Bounded termination.** In the kill zone one worker gets `SIGTERM`, then `SIGKILL` after `term_grace_sec`.
 
-A guard that is killed with `SIGKILL` or suspended with Ctrl-Z cannot resume anything, and what it paused stays stopped until a guard runs again or you run `asmg resume-all`. Run it under a supervisor that restarts it (`examples/launchagent.plist.example` does a dry run; change `--dry-run` to `--apply`).
+A guard that is killed with `SIGKILL` or suspended with Ctrl-Z cannot resume anything, and what it paused stays stopped until `asmg guard --apply` or `asmg resume-all` runs with the same state directory. Run it under a supervisor that restarts it (`examples/launchagent.plist.example` does a dry run; change `--dry-run` to `--apply`).
 
 ## Limitations
 
