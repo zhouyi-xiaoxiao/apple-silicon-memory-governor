@@ -167,7 +167,9 @@ def is_protected(pid: int, cfg: GovernorConfig) -> bool:
     comm = _ps(["-p", str(pid), "-o", "comm="]).decode("utf-8", "replace").strip()
     if not comm:
         return True
-    if os.path.basename(comm).lower() in {item.lower() for item in cfg.protected_basenames}:
+    name = os.path.basename(comm).lower()
+    # A login shell, which is what most terminals start, shows up as "-zsh".
+    if {name, name.lstrip("-")} & {item.lower() for item in cfg.protected_basenames}:
         return True
     if not cfg.protected_arg_substrings:
         return False
@@ -231,13 +233,17 @@ def outstanding_reservations(cfg: GovernorConfig) -> float:
 
 
 def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
-                       include_stopped: bool = False) -> list[dict[str, Any]]:
+                       include_stopped: bool = False,
+                       paused: Optional[dict[int, dict[str, Any]]] = None) -> list[dict[str, Any]]:
     """Rank governed jobs first, then memory-heavy processes.
 
     A job started through a shell script has a protected shell at its head, so
-    the large processes in its group come right after the leaseholders.
+    the large processes in its group come right after the leaseholders. A
+    worker recorded in ``paused`` remains one however small it has become: what
+    a stopped process holds is soon compressed or swapped out.
     """
     skip = {int(pid) for pid in exclude} | {1, os.getpid(), os.getppid()}
+    paused = paused or {}
     rows = _process_rows()
     by_pid = {row["pid"]: row for row in rows}
     lease_pids, lease_groups = set(), set()
@@ -254,11 +260,15 @@ def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
             continue
         if row["is_stopped"] and not include_stopped:
             continue
-        if pid not in lease_pids and row["rss_gb"] < cfg.min_worker_rss_gb:
+        record = paused.get(pid)
+        if record is not None and normalize_lstart(record.get("start_time", "")) != row["start_time"]:
+            record = None  # the PID belongs to someone else now
+        if pid not in lease_pids and record is None and row["rss_gb"] < cfg.min_worker_rss_gb:
             continue
         if is_protected(pid, cfg):
             continue
-        candidates.append({**row, "leased": row["pgid"] in lease_groups})
+        candidates.append({**row, "leased": row["pgid"] in lease_groups,
+                           "preferred_kill": record is not None and bool(record.get("preferred_kill"))})
     candidates.sort(key=lambda row: (row["pid"] not in lease_pids, not row["leased"],
                                      -row["rss_gb"], row["pid"]))
     return candidates
@@ -483,8 +493,8 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
     result.update(decision)
 
     if decision.get("kill"):
-        workers = find_batch_workers(cfg, include_stopped=True)
-        workers.sort(key=lambda row: 0 if state.get(row["pid"], {}).get("preferred_kill") else 1)
+        workers = find_batch_workers(cfg, include_stopped=True, paused=state)
+        workers.sort(key=lambda row: not row.get("preferred_kill"))
         if workers:
             victim = workers[0]
             if dry_run:

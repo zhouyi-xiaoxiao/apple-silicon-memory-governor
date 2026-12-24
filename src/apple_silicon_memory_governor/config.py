@@ -136,7 +136,8 @@ class GovernorConfig:
     admission_poll_sec: float = 5.0
     available_swap_gb: Optional[float] = None
     protected_basenames: FrozenSet[str] = field(default_factory=lambda: frozenset({
-        "zsh", "bash", "sh", "tmux", "screen", "ssh", "sshd", "launchd",
+        "zsh", "bash", "sh", "dash", "ksh", "csh", "tcsh", "fish",
+        "tmux", "screen", "ssh", "sshd", "launchd",
         "loginwindow", "windowserver", "caffeinate", "apple-silicon-memory-governor", "claude", "codex",
     }))
     protected_arg_substrings: tuple[str, ...] = (

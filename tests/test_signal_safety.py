@@ -18,6 +18,7 @@ from apple_silicon_memory_governor.policy import GuardController
 from apple_silicon_memory_governor.state import atomic_write_json, load_paused_state
 
 MOD = "apple_silicon_memory_governor"
+SRC = str(Path(__file__).resolve().parents[1] / "src")
 OTHER_TIME = "Thu Jan 1 00:00:00 1970"
 
 # A leader that starts one child in its own group, prints its PID and sleeps.
@@ -33,6 +34,12 @@ def wait_for(predicate, timeout=90.0):
             return True
         time.sleep(0.05)
     return predicate()
+
+
+def made_up_row(pid, pgid, rss, state="S"):
+    return {"pid": pid, "ppid": 1, "pgid": pgid, "uid": os.getuid(), "state": state,
+            "is_stopped": state == "T", "rss_gb": rss, "elapsed": "01:00",
+            "start_time": f"Mon Jan 5 09:00:{pid % 60:02d} 2026", "comm": "x"}
 
 
 def state_of(pid):
@@ -94,6 +101,39 @@ class TerminateIdentityTests(SafetyCase):
             self.assertIsNone(child.poll())
         self.assertTrue(signals.terminate_worker(row, self.cfg))  # unchanged identity: escalates
         self.assertEqual(child.wait(timeout=90), -signal.SIGKILL)
+
+
+class KillOrderTests(SafetyCase):
+    def would_kill(self, rows, paused, now=1_000_000.0):
+        """The choice of a dry run in a kill zone that has lasted three samples."""
+        controller = GuardController()
+        red = {"telemetry_valid": True, "compressor_segment_pct": 91.0, "swap_used_gb": 0.0}
+        with patch(MOD + ".signals._process_rows", return_value=rows), \
+                patch(MOD + ".signals.is_protected", return_value=False):
+            steps = [signals.guard_step(self.cfg, red, controller, paused, dry_run=True, now=now)
+                     for _ in range(3)]
+        return steps[2].get("would_kill_pid")
+
+    def test_a_worker_that_was_stopped_for_too_long_goes_first(self):
+        """Its resident size says little: what a stopped process holds is soon compressed or swapped out."""
+        stopped, busy = made_up_row(900001, 900001, 0.2, state="T"), made_up_row(900002, 900002, 9.0)
+        record = {"pid": stopped["pid"], "pgid": stopped["pgid"], "start_time": stopped["start_time"],
+                  "group_stopped": True}
+        late, recent = 1_000_000.0 - self.cfg.max_pause_sec - 1, 1_000_000.0 - 5
+        self.assertEqual(self.would_kill([busy, stopped], {900001: dict(record, paused_at=late)}), 900001)
+        self.assertEqual(self.would_kill([busy, stopped], {900001: dict(record, paused_at=recent)}), 900002)
+        self.assertEqual(self.would_kill([stopped], {900001: dict(record, paused_at=recent)}), 900001)
+
+    def test_a_stranger_does_not_inherit_the_place_of_a_dead_worker(self):
+        """The worker is gone and its number was given to another process."""
+        busy = made_up_row(900002, 900002, 9.0)
+        for size in (0.2, 5.0):  # too small to be a worker at all, and large enough
+            stranger = made_up_row(900001, 900001, size)
+            record = {"pid": 900001, "pgid": 900001, "start_time": OTHER_TIME, "paused_at": 1.0,
+                      "group_stopped": False}
+            self.assertEqual(self.would_kill([stranger, busy], {900001: dict(record)}), 900002)
+            self.assertEqual(self.would_kill([stranger], {900001: dict(record)}),
+                             900001 if size >= self.cfg.min_worker_rss_gb else None)
 
 
 class StrandedGroupTests(SafetyCase):
@@ -175,6 +215,26 @@ class TimeLimitTests(SafetyCase):
         self.assertEqual(step["resumed_pids"], [child.pid])
         self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
 
+    def test_when_nobody_reads_the_output(self):
+        """`asmg guard | less`: once the pipe is full, a guard that waits in print() resumes nobody."""
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        try:
+            while True:
+                os.write(writer, b"x" * 512)
+        except BlockingIOError:
+            os.set_blocking(writer, True)
+        guard = subprocess.Popen(  # a dry run: the loop is the same, and it sends no signals
+            [sys.executable, "-m", MOD + ".cli", "guard", "--iterations", "2", "--interval", "0.05",
+             "--state-dir", self._tmp.name], env={**os.environ, "PYTHONPATH": SRC}, stdout=writer)
+        os.close(writer)
+        try:
+            self.assertEqual(guard.wait(timeout=90), 0)
+        finally:
+            guard.kill()
+            guard.wait()
+
 
 class TimeZoneTests(SafetyCase):
     """Start times are compared as text. The zone may differ: a laptop that travels, a shell with TZ set."""
@@ -225,6 +285,30 @@ class ProtectionTests(SafetyCase):
         # Nothing to look for in the arguments: a slow ps changes nothing.
         with patch(MOD + ".signals._ps", side_effect=[b"/opt/bin/python3\n", b""]):
             self.assertFalse(signals.is_protected(5, self.cfg))
+
+    def test_login_shells_are_protected(self):
+        """Terminals start the shell as a login shell, and ps shows that one as -zsh."""
+        for shown in ("-zsh", "-bash", "-/bin/zsh", "-fish", "/bin/ksh", "/bin/tcsh"):
+            with self.subTest(shown), patch(MOD + ".signals._ps", return_value=shown.encode() + b"\n"):
+                self.assertTrue(signals.is_protected(5, self.cfg))
+
+    def test_a_shell_is_left_alone_when_the_command_it_waits_for_is_stopped(self):
+        """The command in x=$(command) runs in the process group of the shell, also at a prompt."""
+        shell = subprocess.Popen(["-sh", "-c", "x=$(sleep 300); exit 7"], executable="/bin/sh",
+                                 env={**os.environ, "HOME": self._tmp.name}, start_new_session=True)
+        self.addCleanup(self._reap, shell)
+
+        def command():
+            return next((row for row in signals._process_rows() if row["pgid"] == shell.pid
+                         and os.path.basename(row["comm"]) == "sleep"), None)
+
+        self.assertTrue(wait_for(lambda: command() is not None))
+        worker, paused = command(), {}
+        self.assertFalse(signals.pause_worker(worker, self.cfg, paused)["group_stopped"])
+        self.assertTrue(wait_for(lambda: state_of(worker["pid"]).startswith("T")))
+        self.assertFalse(state_of(shell.pid).startswith("T"))
+        self.assertTrue(signals.terminate_worker(worker, self.cfg))
+        self.assertEqual(shell.wait(timeout=90), 7)  # the shell went on to its next command
 
 
 class InterruptedPauseTests(SafetyCase):
@@ -312,12 +396,8 @@ class LeaseIdentityTests(SafetyCase):
 
     def test_a_job_behind_a_shell_script_comes_before_an_unrelated_process(self):
         """The shell that governed-run started is protected; its large child is the job."""
-        def row(pid, pgid, rss):
-            return {"pid": pid, "ppid": 1, "pgid": pgid, "uid": os.getuid(), "state": "S", "is_stopped": False,
-                    "rss_gb": rss, "elapsed": "01:00", "start_time": f"Mon Jan 5 09:00:{pid % 60:02d} 2026",
-                    "comm": "x"}
-        script, trainer, helper, stranger = row(900001, 900001, 0.01), row(900002, 900001, 3.0), \
-            row(900003, 900001, 0.1), row(900004, 900004, 9.0)
+        script, trainer = made_up_row(900001, 900001, 0.01), made_up_row(900002, 900001, 3.0)
+        helper, stranger = made_up_row(900003, 900001, 0.1), made_up_row(900004, 900004, 9.0)
         lease = {"pid": script["pid"], "need_gb": 3.0, "role": "running", "start_time": script["start_time"]}
         with patch(MOD + ".signals._process_rows", return_value=[script, trainer, helper, stranger]), \
                 patch(MOD + ".signals.read_active_leases", return_value={"leases": [lease]}), \

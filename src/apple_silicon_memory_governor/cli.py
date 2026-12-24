@@ -5,9 +5,10 @@ import argparse
 import atexit
 import json
 import os
+import select
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from .admission import ON_TIMEOUT, REFUSE, admit, check_need_gb
 from .config import ConfigError, GovernorConfig
@@ -49,6 +50,19 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
                         "else ~/.config/apple-silicon-memory-governor/config.json)")
 
 
+def _report(document: dict[str, Any]) -> None:
+    """Print one line, or drop it while nobody reads the output.
+
+    A guard that hangs in print() cannot resume what it has paused.
+    """
+    try:
+        ready = select.select([], [sys.stdout], [], 0)[1]
+    except (OSError, TypeError, ValueError):  # no file descriptor behind it
+        ready = True
+    if ready:
+        print(json.dumps(document), flush=True)
+
+
 def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
               iterations: int = 0) -> int:
     """Run the guard loop.
@@ -75,7 +89,7 @@ def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
         install_fail_open_handlers(release)
         atexit.register(release)
         if paused:
-            print(json.dumps({"startup_reconcile_resumed": release()}), flush=True)
+            _report({"startup_reconcile_resumed": release()})
     sequence = 0
     try:
         while iterations <= 0 or sequence < iterations:
@@ -86,8 +100,7 @@ def run_guard(cfg: GovernorConfig, apply: bool = False, interval: float = 1.5,
             cfg.ensure_state_dir()
             publish_live_memory(metrics, cfg, {"paused_pids": sorted(paused)})
             append_history(cfg, metrics)
-            print(json.dumps(guard_step(cfg, metrics, controller, paused=paused,
-                                        dry_run=not apply)), flush=True)
+            _report(guard_step(cfg, metrics, controller, paused=paused, dry_run=not apply))
             if iterations <= 0 or sequence < iterations:
                 time.sleep(max(0.05, interval))
     finally:

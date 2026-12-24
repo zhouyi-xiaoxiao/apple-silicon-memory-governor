@@ -95,7 +95,7 @@ class ChildCase(unittest.TestCase):
 
     def only(self, pid):
         """Patch discovery so that the given child is the only candidate."""
-        def fake(cfg, exclude=(), include_stopped=False):
+        def fake(cfg, exclude=(), include_stopped=False, paused=None):
             row = self.row(pid)
             if row is None or pid in set(exclude):
                 return []
@@ -553,7 +553,7 @@ signals.PS_TIMEOUT_SEC = 60.0
 target, state_dir = int(sys.argv[1]), sys.argv[2]
 cfg = GovernorConfig(state_dir=Path(state_dir), protected_arg_substrings=())
 
-def only(cfg, exclude=(), include_stopped=False):
+def only(cfg, exclude=(), include_stopped=False, paused=None):
     rows = [r for r in signals._process_rows() if r["pid"] == target]
     if not rows or target in set(exclude) or (rows[0]["is_stopped"] and not include_stopped):
         return []

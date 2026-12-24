@@ -159,8 +159,8 @@ Earlier versions of this file also listed readings during and right after infere
 
 | Zone | Reached by | Effect with `--apply` |
 | --- | --- | --- |
-| `GREEN` | none of the below | paused workers are resumed, one at a time |
-| `YELLOW` | wired projection or free disk past its line; on smaller Macs also swap past a line while the kernel reports no pressure | none, advice only |
+| `GREEN` | none of the below | paused workers are resumed, one at a time, once below the resume lines |
+| `YELLOW` | wired projection or free disk past its line; on smaller Macs also swap past a line while the kernel reports no pressure | advice only: nothing is paused, resuming goes on |
 | `ORANGE_PAUSE` | compressor or swap past the pause line; on smaller Macs also a swap-in storm | after three samples, pause one worker |
 | `RED_KILL` | compressor or swap past the kill line | after three samples, or at once if the compressor is past 94 %, terminate one worker |
 | `BLACKOUT` | telemetry could not be read | nothing new is paused; the time limit on pauses still applies |
@@ -174,7 +174,7 @@ A worker is a process of yours that was started with `governed-run`, or that use
 - **Protected processes.** Shells, terminals, ssh, everything under `/Applications` and `/System`, and the names you add are never signalled. This goes by the name and arguments that `ps` shows, so a program that changes its own title is judged by that title. A process for which `ps` gives no answer counts as protected. A process group is signalled as a group only when every member is unprotected; otherwise only the worker itself is.
 - **Identity checks.** A process is signalled only if its start time still matches the one recorded, including just before `SIGKILL`. A PID that was reused is left alone.
 - **The record is written first.** The pause record is on disk before `SIGSTOP` is sent. If it cannot be written, nothing is stopped.
-- **Pauses end.** Once pressure has been low for three samples, workers are resumed one at a time, 5 s or more apart. No worker stays stopped longer than `max_pause_sec` (180 s) unless pressure is in the kill zone. With `--apply`, the guard resumes everything on `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, normal exit, an unhandled error, five failed steps in a row, and at the next start. If a paused worker dies, the rest of its group is still resumed.
+- **Pauses end.** Once pressure has been low for three samples, workers are resumed one at a time, 5 s or more apart. No worker stays stopped longer than `max_pause_sec` (180 s) unless pressure is in the kill zone; there it is the first to be terminated. With `--apply`, the guard resumes everything on `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, normal exit, an unhandled error, five failed steps in a row, and at the next start. If a paused worker dies, the rest of its group is still resumed.
 - **One guard at a time.** A second `asmg guard --apply` on the same state directory exits with code 3.
 - **Bounded termination.** In the kill zone one worker gets `SIGTERM`, then `SIGKILL` after `term_grace_sec`.
 
