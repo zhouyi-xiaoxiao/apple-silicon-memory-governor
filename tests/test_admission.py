@@ -60,6 +60,10 @@ class DecisionTests(AdmissionCase):
         self.assertEqual(self.decide(0.1, swap=12.5, level=2).reason, "pressure")
         self.assertEqual(self.decide(0.1, rate=9000.0, level=2).reason, "swap_storm")
 
+    def test_critical_kernel_pressure_refuses_below_every_line(self):
+        self.assertEqual(self.decide(0.1, level=4).reason, "pressure")
+        self.assertTrue(self.decide(0.1, level=2))  # WARN is everyday life on a small Mac
+
     def test_unreadable_telemetry_and_impossible_sizes(self):
         self.assertEqual(self.decide(1.0, valid=False).reason, "telemetry_unavailable")
         self.assertEqual(self.decide(500.0).reason, "exceeds_pool")
@@ -141,8 +145,9 @@ class ReservationTests(AdmissionCase):
         {"pid": 200, "pgid": 200, "start_time": "Mon Jan 5 10:00:00 2026", "rss_gb": 0.1},
     ]
 
-    def reserved(self, *leases, rows=None):
+    def reserved(self, *leases, rows=None, footprints=None):
         with patch(MOD + ".signals.read_active_leases", return_value={"leases": list(leases)}), \
+                patch(MOD + ".signals.process_footprint_gb", side_effect=(footprints or {}).get), \
                 patch(MOD + ".signals._process_rows", return_value=self.ROWS if rows is None else rows):
             return signals.outstanding_reservations(self.cfg)
 
@@ -150,6 +155,13 @@ class ReservationTests(AdmissionCase):
         lease = {"pid": 100, "start_time": "Mon Jan 5 09:00:00 2026", "need_gb": 10.0, "role": "running"}
         self.assertAlmostEqual(self.reserved(lease), 6.0)
         self.assertAlmostEqual(self.reserved(dict(lease, need_gb=2.0)), 0.0)
+
+    def test_what_a_job_uses_is_its_footprint_not_its_resident_size(self):
+        lease = {"pid": 100, "start_time": "Mon Jan 5 09:00:00 2026", "need_gb": 10.0, "role": "running"}
+        # GPU, compressed and swapped memory shows up in the telemetry but not in ps:
+        self.assertAlmostEqual(self.reserved(lease, footprints={100: 8.0, 101: 1.5}), 0.5)
+        # Pages of a mapped file show up in ps but not in the telemetry:
+        self.assertAlmostEqual(self.reserved(lease, footprints={100: 0.5, 101: 0.5}), 9.0)
 
     def test_a_pending_job_reserves_everything(self):
         lease = {"pid": 200, "start_time": "Mon Jan 5 10:00:00 2026", "need_gb": 10.0, "role": "pending"}
@@ -184,6 +196,21 @@ class CommandLineTests(AdmissionCase):
     def test_on_timeout_run_is_visible_in_the_answer(self):
         code, answer = self.asmg("admit", "--need-gb", "500", "--on-timeout", "run")
         self.assertEqual((code, answer["admitted"], answer["forced"]), (0, True, True))
+
+    def test_ctrl_c_ends_a_wait_without_a_traceback(self):
+        def pressed(*_args, **_kwargs):
+            raise KeyboardInterrupt
+        err = io.StringIO()
+        with patch.dict(os.environ, {"ASMG_PHYSICAL_MEMORY_GB": "16", "ASMG_AVAILABLE_SWAP_GB": "500"}), \
+                patch(MOD + ".admission.time.sleep", side_effect=pressed), \
+                self.telemetry(sample(committed=22.0)), contextlib.redirect_stderr(err):
+            state = ["--state-dir", str(self.dir)]
+            self.assertEqual(cli.main(["admit", "--need-gb", "8", "--wait-sec", "60", *state]), 130)
+            self.assertEqual(runner.main(["--need-gb", "8", *state, "--", "true"]), 130)
+        self.assertIn("not started", err.getvalue())
+        self.assertEqual(list(self.dir.glob("lease-*")), [])
+        with patch(MOD + ".cli.run_guard", side_effect=pressed):
+            self.assertEqual(cli.main(["guard", *state]), 130)
 
     def test_nonsense_sizes_are_usage_errors(self):
         for text in ("nan", "-3", "lots"):

@@ -16,7 +16,7 @@ from typing import Any, Callable
 from . import signals
 from .config import GovernorConfig
 from .probes import (GIB, _disk_free_gb, _swap_directory, probe_ioreg,
-                     probe_kernel_sysctls, probe_vm_stat)
+                     probe_kernel_sysctls, probe_vm_stat, process_footprint_gb)
 
 OK, FAILED, SKIPPED = "ok", "failed", "skipped"
 
@@ -72,6 +72,13 @@ def check_gpu(cfg: GovernorConfig) -> dict[str, Any]:
                   f"{sample['gpu_alloc_gb']:.2f} GiB allocated, {sample['gpu_in_use_gb']:.2f} GiB in use")
 
 
+def check_footprint(cfg: GovernorConfig) -> dict[str, Any]:
+    used = process_footprint_gb(os.getpid())
+    if used is None:
+        return _result("footprint", FAILED, "proc_pid_rusage did not answer")
+    return _check("footprint", 0 < used <= cfg.physical_memory_gb, f"{used:.3f} GiB in this process")
+
+
 def check_swap_volume() -> dict[str, Any]:
     directory = _swap_directory()
     if directory is None:
@@ -105,14 +112,18 @@ def check_pause_resume(timeout: float = 15.0) -> dict[str, Any]:
             # plain Python that a user's protection list may well cover.
             cfg = GovernorConfig(state_dir=Path(directory), protected_basenames=frozenset(),
                                  protected_arg_substrings=())
+            table: list[dict[str, Any]] = []
             rows: list[dict[str, Any]] = []
 
             def visible() -> bool:
-                rows[:] = [row for row in signals._process_rows() if row["pid"] == child.pid]
+                table[:] = signals._process_rows()
+                rows[:] = [row for row in table if row["pid"] == child.pid]
                 return bool(rows) and rows[0]["pgid"] == child.pid
 
             if not _wait_for(visible, timeout):
-                return _result(name, FAILED, "ps did not list the test process")
+                return _result(name, FAILED, "ps did not list the test process" if table else
+                               f"ps did not answer within {signals.PS_TIMEOUT_SEC:g} s; "
+                               "a guard could not act on this machine right now either")
             if signals.pause_worker(rows[0], cfg, {}) is None:
                 return _result(name, FAILED, "the test process could not be paused")
             if not _wait_for(lambda: _is_stopped(child.pid), timeout):
@@ -137,10 +148,10 @@ def run_selftest(cfg: GovernorConfig, platform: str = sys.platform) -> dict[str,
         kernel = probe_kernel_sysctls()
         checks = [check_physical_memory(cfg), check_vm_stat(cfg), check_swap(kernel),
                   check_compressor(kernel), check_pressure_level(kernel), check_gpu(cfg),
-                  check_swap_volume()]
+                  check_footprint(cfg), check_swap_volume()]
     else:
         checks = [_result(name, SKIPPED, f"macOS only, this is {platform}") for name in (
             "physical_memory", "vm_stat", "swap", "compressor", "pressure_level", "gpu",
-            "swap_volume")]
+            "footprint", "swap_volume")]
     checks.append(check_pause_resume())
     return {"selftest": all(check["status"] != FAILED for check in checks), "checks": checks}

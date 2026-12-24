@@ -44,6 +44,9 @@
         "none"
       ]
     },
+    "gpu_idle_mapped_gb": {
+      "type": "number"
+    },
     "effective_committed_gb": {
       "type": "number"
     },
@@ -61,6 +64,15 @@
     },
     "swapfile_count": {
       "type": "integer"
+    },
+    "pressure_zone": {
+      "enum": [
+        "GREEN",
+        "YELLOW",
+        "ORANGE_PAUSE",
+        "RED_KILL",
+        "BLACKOUT"
+      ]
     },
     "vm_pressure": {
       "enum": [

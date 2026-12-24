@@ -56,4 +56,6 @@ Every number can be set in a JSON file (`~/.config/apple-silicon-memory-governor
 | `max_pause_sec`, `pause_cooldown_sec`, `resume_cooldown_sec`, `kill_cooldown_sec`, `term_grace_sec` | timing |
 | `pause_climb_seg_delta`, `pause_climb_swap_delta` | how much worse it must get before a second worker is paused |
 
-If you change one line of a group, the others move only when they would otherwise be out of order. The file may also contain `state_dir`, and `protected_basenames` / `protected_arg_substrings`, which add to the built-in lists. Unknown names and contradictory lines are errors (exit code 2).
+If you change the pause or kill line of a group, the others move only when they would otherwise be out of order. A resume line at or above its pause line is an error, and so are other contradictions, wrong types and unknown names in the file (exit code 2). `ASMG_*` variables with unknown names are ignored. The file may also contain `state_dir`, and `protected_basenames` / `protected_arg_substrings`, which add to the built-in lists.
+
+To let the guard pause but never kill, put the kill lines out of reach: `{"kill_swap_gb": 9999, "kill_seg_pct": 999}`.

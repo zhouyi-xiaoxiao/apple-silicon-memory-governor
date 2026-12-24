@@ -72,7 +72,9 @@ A job is admitted when
 memory in use + memory promised to other governed jobs + --need-gb  <=  admission limit
 ```
 
-and the machine is not under pressure. The limit is 1.48 × physical memory (190 GB on a 128 GB Mac, 23.75 GB on a 16 GB one), less if the disk cannot hold that much swap.
+and no pause or kill line is reached, no swap-in storm is seen, and the kernel does not report `CRITICAL`. The limit is 1.48 × physical memory (190 GB on a 128 GB Mac, 23.75 GB on a 16 GB one), less if the disk cannot hold that much swap.
+
+Memory in use is `effective_committed_gb`: wired, anonymous, compressed and swapped memory, plus idle GPU memory that no process is charged for (`gpu_idle_mapped_gb`), such as a model mapped from its file. File cache is not counted. It is an estimate; [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) shows how it is made.
 
 | | `asmg admit` | `governed-run` |
 | --- | --- | --- |
@@ -81,7 +83,7 @@ and the machine is not under pressure. The limit is 1.48 × physical memory (190
 | does not fit when the wait ends | exit 1 | exit 75, command not started |
 | with `--on-timeout run` | exit 0, `"forced": true` | runs the command anyway and says so |
 
-A request larger than the limit, or telemetry that cannot be read three times in a row, is answered at once instead of after the full wait. `governed-run` keeps its request reserved while the command runs, minus what the command already uses, so two jobs started together cannot both be promised the last free memory.
+A request larger than the limit, or telemetry that cannot be read three times in a row, is answered at once instead of after the full wait. `governed-run` keeps its request reserved while the command runs, minus the memory already charged to the command and its process group, so two jobs started together cannot both be promised the last free memory.
 
 > **Changed in 0.2.0.** Up to 0.1.1 `--need-gb` was accepted but never used: `asmg admit --need-gb 500` answered yes on any Mac outside the kill zone, and `governed-run` started the command after 30 to 60 minutes no matter what. To get that last part back, use `--on-timeout run`.
 
@@ -91,30 +93,31 @@ A request larger than the limit, or telemetry that cannot be read three times in
 
 ```json
 {
-  "anonymous_gb": 43.16,
-  "compressor_gb": 18.56,
+  "anonymous_gb": 77.51,
+  "compressor_gb": 21.57,
   "compressor_pct_source": "segments",
-  "compressor_segment_pct": 13.46,
-  "compressor_segment_total": 338727.0,
-  "disk_free_gb": 1697.41,
-  "effective_committed_gb": 81.09,
-  "gpu_alloc_gb": 57.41,
-  "gpu_in_use_gb": 0.68,
+  "compressor_segment_pct": 15.95,
+  "compressor_segment_total": 401350.0,
+  "disk_free_gb": 1660.17,
+  "effective_committed_gb": 131.19,
+  "gpu_alloc_gb": 79.2,
+  "gpu_idle_mapped_gb": 19.6,
+  "gpu_in_use_gb": 1.76,
   "gpu_valid": true,
-  "headroom_gb": 108.91,
+  "headroom_gb": 58.81,
   "loop_stall_sec": 0.0,
   "physical_memory_gb": 128.0,
   "pool_cap_gb": 190.0,
   "pressure_zone": "GREEN",
   "sample_seq": 0,
   "schema_version": 2,
-  "swap_used_gb": 0.62,
+  "swap_used_gb": 0.96,
   "swapfile_count": 2,
   "swapins_per_sec": 0.0,
   "swapouts_per_sec": 0.0,
   "telemetry_valid": true,
   "thresholds": {
-    "available_swap_gb": 1698.05,
+    "available_swap_gb": 1661.13,
     "evict_wired_gb": 102.0,
     "kill_seg_pct": 90.0,
     "kill_swap_gb": 70.0,
@@ -132,22 +135,23 @@ A request larger than the limit, or telemetry that cannot be read three times in
     "thrash_swapins_per_sec": 3500.0,
     "wired_warn_gb": 94.0
   },
-  "ts_epoch": 1798098647.42,
+  "ts_epoch": 1798112188.07,
   "vm_pressure": "NORMAL",
   "vm_pressure_level": 1,
-  "wired_metal_gb": 61.91,
-  "wired_projected_gb": 61.91,
-  "wired_system_gb": 9.51
+  "wired_metal_gb": 83.7,
+  "wired_projected_gb": 83.7,
+  "wired_system_gb": 11.56
 }
 ```
 
-An idle local model server was loaded at the time. It shows why `Pages wired down` alone misleads: the GPU driver had allocated far more than was wired, and macOS wires it again as soon as the model is used. `wired_projected_gb` is the estimate for that moment.
+A local model server and a Python job held GPU memory at the time, both idle. The sample shows why `Pages wired down` alone misleads: the GPU driver had allocated far more than was wired, and macOS wires it again as soon as a model is used. `wired_projected_gb` is the estimate for that moment.
 
-| Same machine and day, model idle | Wired | GPU in use | GPU allocated | Projected |
+| Same machine and day, GPU idle | Wired | GPU in use | GPU allocated | Projected |
 | --- | ---: | ---: | ---: | ---: |
-| first reading | 9.11 GB | 0.96 GB | 57.93 GB | 62.43 GB |
+| only the model server, first reading | 9.11 GB | 0.96 GB | 57.93 GB | 62.43 GB |
 | 13 minutes later | 9.54 GB | 0.63 GB | 57.40 GB | 61.90 GB |
-| 22 minutes later (the sample above) | 9.51 GB | 0.68 GB | 57.41 GB | 61.91 GB |
+| 22 minutes later | 9.51 GB | 0.68 GB | 57.41 GB | 61.91 GB |
+| 4 hours later, with the Python job (the sample above) | 11.56 GB | 1.76 GB | 79.20 GB | 83.70 GB |
 
 Earlier versions of this file also listed readings during and right after inference. No recording of them could be found, so they were removed.
 
@@ -155,33 +159,35 @@ Earlier versions of this file also listed readings during and right after infere
 
 | Zone | Reached by | Effect with `--apply` |
 | --- | --- | --- |
-| `GREEN` | none of the below | paused workers are resumed, one per sample |
+| `GREEN` | none of the below | paused workers are resumed, one at a time |
 | `YELLOW` | wired projection or free disk past its line; on smaller Macs also swap past a line while the kernel reports no pressure | none, advice only |
 | `ORANGE_PAUSE` | compressor or swap past the pause line; on smaller Macs also a swap-in storm | after three samples, pause one worker |
-| `RED_KILL` | compressor or swap past the kill line | after three samples, terminate one worker |
+| `RED_KILL` | compressor or swap past the kill line | after three samples, or at once if the compressor is past 94 %, terminate one worker |
 | `BLACKOUT` | telemetry could not be read | nothing new is paused; the time limit on pauses still applies |
 
 A swap-in storm is 3,500 or more pages per second read back from swap for five samples in a row while the kernel reports `WARN` or `CRITICAL`. It never kills. On Macs of about 83 GB and more it is only reported, so a 128 GB Mac behaves as it did with 0.1.1.
 
-A worker is a process of yours that was started with `governed-run`, or that uses more than a minimum of memory (an eighth of physical memory, between 1.5 and 4 GB), and that is not protected. Jobs started with `governed-run` are chosen first. If there are none, `guard --apply` can stop a large process that has nothing to do with your jobs, such as a development server or a virtual machine; list what must never be touched in `protected_basenames`.
+A worker is a process of yours that was started with `governed-run`, or that uses more than a minimum of memory (an eighth of physical memory, between 1.5 and 4 GB), and that is not protected. Jobs started with `governed-run` are chosen first; if such a job is a shell script, the large processes it started are. If there are none, `guard --apply` can stop a large process that has nothing to do with your jobs, such as a development server or a virtual machine; list what must never be touched in `protected_basenames`. With `min_worker_rss_gb` set to a size no process reaches, such as 9999, the guard touches nothing but commands started with `governed-run`.
 
 ## Safety model
 
-- **Protected processes.** Shells, terminals, ssh, everything under `/Applications` and `/System`, and the names you add are never signalled. A process group is signalled as a group only when every member is unprotected; otherwise only the worker itself is.
+- **Protected processes.** Shells, terminals, ssh, everything under `/Applications` and `/System`, and the names you add are never signalled. This goes by the name and arguments that `ps` shows, so a program that changes its own title is judged by that title. A process for which `ps` gives no answer counts as protected. A process group is signalled as a group only when every member is unprotected; otherwise only the worker itself is.
 - **Identity checks.** A process is signalled only if its start time still matches the one recorded, including just before `SIGKILL`. A PID that was reused is left alone.
 - **The record is written first.** The pause record is on disk before `SIGSTOP` is sent. If it cannot be written, nothing is stopped.
-- **Pauses end.** One worker is resumed per sample once pressure has been low for three samples. No worker stays stopped longer than `max_pause_sec` (180 s) unless pressure is in the kill zone. With `--apply`, the guard resumes everything on `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, normal exit, an unhandled error, five failed steps in a row, and at the next start. If a paused worker is killed by someone else, the rest of its group is still resumed.
+- **Pauses end.** Once pressure has been low for three samples, workers are resumed one at a time, 5 s or more apart. No worker stays stopped longer than `max_pause_sec` (180 s) unless pressure is in the kill zone. With `--apply`, the guard resumes everything on `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, normal exit, an unhandled error, five failed steps in a row, and at the next start. If a paused worker dies, the rest of its group is still resumed.
 - **One guard at a time.** A second `asmg guard --apply` on the same state directory exits with code 3.
 - **Bounded termination.** In the kill zone one worker gets `SIGTERM`, then `SIGKILL` after `term_grace_sec`.
 
-A guard that is itself killed with `SIGKILL` cannot run its exit handler, and what it paused stays stopped until a guard starts again or you run `asmg resume-all`. Run it under a supervisor that restarts it (see `examples/launchagent.plist.example`).
+A guard that is killed with `SIGKILL` or suspended with Ctrl-Z cannot resume anything, and what it paused stays stopped until a guard runs again or you run `asmg resume-all`. Run it under a supervisor that restarts it (`examples/launchagent.plist.example` does a dry run; change `--dry-run` to `--apply`).
 
 ## Limitations
 
 - Thresholds were checked against readings from a 128 GB and a 16 GB Mac, neither of which was out of memory at the time. Other sizes follow the same rules but have not been measured.
 - `Pages wired down`, compressor and GPU figures come from `vm_stat`, `sysctl` and `ioreg`. The compressor names were read on macOS 26.6 and 27.2.1; the names from Apple's published XNU source are tried as well, but have not been tested on an older system. `asmg selftest` tells you if one is missing.
 - `vm_stat`, `sysctl`, `ioreg` and `ps` each get 2 seconds to answer. On a Mac that has already ground to a halt they may not: listing all processes once took 27 s on the overloaded M5 Max. The guard then stops nothing in that sample and tries again in the next one, so it is a tool for staying out of that state, not for getting out of it.
-- Resident size, which decides who counts as a worker, does not include memory that is compressed or swapped out.
+- Resident size, which decides who counts as a worker, leaves out memory that is compressed, swapped out or held in GPU buffers: a test process with a 4 GB Metal buffer showed 0.01 GB. A job started with `governed-run` is a worker whatever its size.
+- A governed job that maps its model from a file is counted twice while it runs, so another job may be refused although it would fit. With a 4 GB file and `--need-gb 5`, memory in use rose by 4.1 GB while 4.7 GB stayed reserved. For a buffer allocated by Metal the reservation shrinks as it should (1.0 GB left).
+- If a paused worker is the foreground job of a terminal, the shell takes the terminal back. Once resumed, the job goes on in the background and stops again when it reads from the terminal; type `fg`. Jobs started with `governed-run` have a session of their own and are not affected.
 - On Linux only the policy, state and process code runs. There is no telemetry, so `asmg admit` answers no.
 
 ## More

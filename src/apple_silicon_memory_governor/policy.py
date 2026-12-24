@@ -22,10 +22,14 @@ def kernel_pressure_level(metrics: dict[str, Any]) -> int:
 def evaluate_zone(metrics: dict[str, Any], cfg: GovernorConfig) -> str:
     """Classify one sample while keeping wired memory advisory-only.
 
+    A sample marked as unreadable is ``BLACKOUT``: its zeros mean nothing.
+
     With ``swap_needs_pressure`` (the default below the reference size) the
     pause line needs kernel level WARN and the kill line CRITICAL. Swap that
     is merely full of cold pages is then YELLOW, not a reason to stop anything.
     """
+    if not metrics.get("telemetry_valid", True):
+        return "BLACKOUT"
     seg = float(metrics.get("compressor_segment_pct", 0.0))
     swap = float(metrics.get("swap_used_gb", 0.0))
     level = kernel_pressure_level(metrics)

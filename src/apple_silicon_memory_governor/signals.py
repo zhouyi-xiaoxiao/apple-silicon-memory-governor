@@ -7,7 +7,7 @@ Safety rules enforced here:
 * A record is only ever removed once the process was resumed, is gone, or
   its PID now belongs to a different process.
 * Process identity is the full ``lstart`` timestamp (five whitespace
-  separated tokens under ``LC_ALL=C``), compared whitespace-normalised.
+  separated tokens under ``LC_ALL=C``) in UTC, compared whitespace-normalised.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from .config import GovernorConfig
 from .policy import evaluate_zone
+from .probes import process_footprint_gb
 from .state import load_paused_state, read_active_leases, save_paused_state
 
 #: ``ps -o lstart=`` always prints five tokens under ``LC_ALL=C``,
@@ -35,11 +36,19 @@ GONE = "gone"
 RETRY = "retry"
 
 
-def _ps(args: list[str]) -> bytes:
+def _ps(args: list[str], local_time: bool = False) -> bytes:
+    """Run ``ps``. Times are UTC unless ``local_time`` is set.
+
+    In local time every process would look like a stranger after a change of
+    time zone, or from a shell that has its own ``TZ``.
+    """
+    env = {**os.environ, "LC_ALL": "C"}
+    if not local_time:
+        env["TZ"] = "UTC0"
     try:
         result = subprocess.run(["ps"] + args, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=PS_TIMEOUT_SEC,
-                                env={**os.environ, "LC_ALL": "C"}, check=False)
+                                env=env, check=False)
         return bytes(result.stdout)
     except (OSError, subprocess.SubprocessError):
         return b""
@@ -68,9 +77,10 @@ def process_state(pid: int) -> str:
     return _ps(["-p", str(pid), "-o", "state="]).decode("utf-8", "replace").strip()
 
 
-def process_start_time(pid: int) -> str:
+def process_start_time(pid: int, local_time: bool = False) -> str:
     """Return the normalised ``lstart`` of a process, or an empty string."""
-    return normalize_lstart(_ps(["-p", str(pid), "-o", "lstart="]).decode("utf-8", "replace"))
+    return normalize_lstart(
+        _ps(["-p", str(pid), "-o", "lstart="], local_time).decode("utf-8", "replace"))
 
 
 def start_time_for_record(pid: int, attempts: int = 5) -> str:
@@ -106,15 +116,16 @@ def verified_lstart(pid: int, expected: str) -> Optional[bool]:
         if not state:
             return None
         return state.startswith("T")
-    current = process_start_time(pid)
-    if not current:
-        return None
     wanted_tokens = wanted.split()
-    if len(wanted_tokens) < LSTART_TOKENS:
-        # Record written by 0.1.0, which truncated lstart to its first token.
-        # Accept a prefix match so those workers can still be resumed.
-        return current.split()[:len(wanted_tokens)] == wanted_tokens
-    return current == wanted
+    # Up to 0.1.1 records held local time, and those of 0.1.0 only the first
+    # token of it. A prefix match keeps the workers behind them resumable.
+    for local_time in (False, True):
+        current = process_start_time(pid, local_time).split()
+        if not current:
+            return None
+        if current[:len(wanted_tokens)] == wanted_tokens:
+            return True
+    return False
 
 
 def parse_process_line(line: str) -> Optional[dict[str, Any]]:
@@ -152,15 +163,16 @@ def _process_rows() -> list[dict[str, Any]]:
 
 
 def is_protected(pid: int, cfg: GovernorConfig) -> bool:
-    """Fail safe when ps is empty and protect configured names/arguments."""
+    """Protect configured names and arguments, and whatever ``ps`` is silent about."""
     comm = _ps(["-p", str(pid), "-o", "comm="]).decode("utf-8", "replace").strip()
     if not comm:
         return True
     if os.path.basename(comm).lower() in {item.lower() for item in cfg.protected_basenames}:
         return True
+    if not cfg.protected_arg_substrings:
+        return False
     args = _ps(["-p", str(pid), "-o", "args="]).decode("utf-8", "replace").strip().lower()
-    haystack = args or comm.lower()
-    return any(item.lower() in haystack for item in cfg.protected_arg_substrings)
+    return not args or any(item.lower() in args for item in cfg.protected_arg_substrings)
 
 
 def is_safe_group(pid: int, pgid: int, cfg: GovernorConfig) -> bool:
@@ -187,6 +199,11 @@ def _lease_owner(lease: dict[str, Any], rows: dict[int, dict[str, Any]]) -> Opti
     return row if row is not None and started and row["start_time"] == started else None
 
 
+def _used_gb(row: dict[str, Any]) -> float:
+    footprint = process_footprint_gb(row["pid"])
+    return row["rss_gb"] if footprint is None else footprint
+
+
 def outstanding_reservations(cfg: GovernorConfig) -> float:
     """GB promised to governed jobs that they have not taken up yet.
 
@@ -207,7 +224,7 @@ def outstanding_reservations(cfg: GovernorConfig) -> float:
         if owner is None and normalize_lstart(lease.get("start_time", "")):
             continue  # the PID belongs to someone else now
         if owner is not None and lease.get("role") == "running":
-            used = sum(row["rss_gb"] for row in rows.values() if row["pgid"] == owner["pgid"])
+            used = sum(_used_gb(row) for row in rows.values() if row["pgid"] == owner["pgid"])
             need = max(0.0, need - used)
         total += need
     return total
@@ -215,15 +232,20 @@ def outstanding_reservations(cfg: GovernorConfig) -> float:
 
 def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
                        include_stopped: bool = False) -> list[dict[str, Any]]:
-    """Rank live lease workers first, then memory-heavy processes."""
+    """Rank governed jobs first, then memory-heavy processes.
+
+    A job started through a shell script has a protected shell at its head, so
+    the large processes in its group come right after the leaseholders.
+    """
     skip = {int(pid) for pid in exclude} | {1, os.getpid(), os.getppid()}
     rows = _process_rows()
     by_pid = {row["pid"]: row for row in rows}
-    lease_pids = set()
+    lease_pids, lease_groups = set(), set()
     for lease in read_active_leases(cfg)["leases"]:
         owner = _lease_owner(lease, by_pid) if lease.get("role") == "running" else None
         if owner is not None:
             lease_pids.add(owner["pid"])
+            lease_groups.add(owner["pgid"])
     uid = os.getuid()
     candidates = []
     for row in rows:
@@ -232,13 +254,13 @@ def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
             continue
         if row["is_stopped"] and not include_stopped:
             continue
-        leased = pid in lease_pids
-        if not leased and row["rss_gb"] < cfg.min_worker_rss_gb:
+        if pid not in lease_pids and row["rss_gb"] < cfg.min_worker_rss_gb:
             continue
         if is_protected(pid, cfg):
             continue
-        candidates.append({**row, "leased": leased})
-    candidates.sort(key=lambda row: (0 if row["leased"] else 1, -row["rss_gb"], row["pid"]))
+        candidates.append({**row, "leased": row["pgid"] in lease_groups})
+    candidates.sort(key=lambda row: (row["pid"] not in lease_pids, not row["leased"],
+                                     -row["rss_gb"], row["pid"]))
     return candidates
 
 
@@ -293,10 +315,11 @@ def resume_one(pid: int, record: dict[str, Any], cfg: GovernorConfig,
     grouped = bool(record.get("group_stopped")) and pgid > 1 and pgid != os.getpgrp()
     identity = verified_lstart(pid, str(record.get("start_time", "")))
     if identity is False:
-        # The worker died while its group was stopped: its children are still
-        # stopped and nothing else would ever wake them. While a group has
-        # members its number is not handed out again, so this is still ours.
-        if grouped and not pid_alive(pid):
+        # The worker is gone, but the rest of its group may still be stopped
+        # and nothing else would ever wake it. While a group has members its
+        # number is not handed out again. So the group is still ours, unless
+        # that very number now belongs to a new process.
+        if grouped and not (pid == pgid and pid_alive(pid)):
             try:
                 os.killpg(pgid, signal.SIGCONT)
                 return RESUMED
@@ -369,8 +392,11 @@ def terminate_worker(worker: dict[str, Any], cfg: GovernorConfig,
 
 def resume_all_paused(cfg: GovernorConfig,
                       paused: Optional[dict[int, dict[str, Any]]] = None,
-                      fail_open: bool = True) -> int:
-    """Resume every recorded worker; keep only records that need a retry."""
+                      fail_open: bool = True, save: bool = True) -> int:
+    """Resume every recorded worker; keep only records that need a retry.
+
+    ``save=False`` only sends the signals and leaves the record file alone.
+    """
     state = paused if paused is not None else load_paused_state(cfg)
     count = 0
     for pid, record in list(state.items()):
@@ -379,7 +405,8 @@ def resume_all_paused(cfg: GovernorConfig,
             count += 1
         if outcome != RETRY:
             state.pop(pid, None)
-    save_paused_state(cfg, state)
+    if save:
+        save_paused_state(cfg, state)
     return count
 
 
@@ -430,20 +457,21 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
                    state: dict[int, dict[str, Any]], dry_run: bool,
                    wall_now: float) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    zone_now = evaluate_zone(metrics, cfg) if metrics.get("telemetry_valid") else "BLACKOUT"
+    zone_now = evaluate_zone(metrics, cfg)
     resumed: list[int] = []
 
     # Bounded pause: runs even during a telemetry blackout. Under RED the
     # worker stays stopped and becomes the preferred kill candidate instead.
+    # A pause that seems to lie in the future means the clock was set back.
     for pid, record in sorted(state.items(), key=lambda item: _paused_at(item[1])):
-        if wall_now - _paused_at(record) < cfg.max_pause_sec:
+        if 0 <= wall_now - _paused_at(record) < cfg.max_pause_sec:
             continue
         if zone_now == "RED_KILL":
             record["preferred_kill"] = True
             continue
         if dry_run:
             continue
-        outcome = resume_one(pid, record, cfg)
+        outcome = resume_one(pid, record, cfg, fail_open=True)
         if outcome == RESUMED:
             resumed.append(pid)
             controller.note_resume()
@@ -465,7 +493,11 @@ def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any
             elif terminate_worker(victim, cfg):
                 result["killed_pid"] = victim["pid"]
                 controller.note_kill()
-                if state.pop(victim["pid"], None) is not None:
+                # If only the worker was signalled, the rest of the group it
+                # was paused with is still stopped.
+                record = state.get(victim["pid"])
+                if record is not None and resume_one(victim["pid"], record, cfg, fail_open=True) != RETRY:
+                    state.pop(victim["pid"], None)
                     save_paused_state(cfg, state)
     elif decision.get("pause"):
         workers = find_batch_workers(cfg, exclude=state.keys())

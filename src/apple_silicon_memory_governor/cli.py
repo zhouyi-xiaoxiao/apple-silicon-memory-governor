@@ -22,6 +22,7 @@ from .state import append_history, load_autotune, load_paused_state, publish_liv
 EXIT_REFUSED = 1
 EXIT_USAGE = 2
 EXIT_ALREADY_RUNNING = 3
+EXIT_INTERRUPTED = 130
 
 
 def need_gb_argument(text: str) -> float:
@@ -111,6 +112,19 @@ def _status(cfg: GovernorConfig, as_json: bool) -> int:
     return 0
 
 
+def _resume_all(cfg: GovernorConfig) -> int:
+    # The record file belongs to the guard while one is running. Rewriting it
+    # here could drop a record that the guard is adding at this moment.
+    lock_fd = acquire_guard_lock(cfg)
+    try:
+        resumed = resume_all_paused(cfg, save=lock_fd is not None)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+    print(json.dumps({"resumed": resumed}))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="asmg")
     sub = parser.add_subparsers(dest="action", required=True)
@@ -139,14 +153,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    """Run the asmg command."""
-    args = _parser().parse_args(argv)
-    try:
-        cfg = GovernorConfig.load(config_path=args.config, state_dir=args.state_dir)
-    except ConfigError as exc:
-        print(f"asmg: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+def _dispatch(args: argparse.Namespace, cfg: GovernorConfig) -> int:
     if args.action == "status":
         return _status(cfg, args.json)
     if args.action == "admit":
@@ -157,8 +164,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return run_guard(cfg, apply=args.apply, interval=args.interval,
                          iterations=args.iterations)
     if args.action == "resume-all":
-        print(json.dumps({"resumed": resume_all_paused(cfg)}))
-        return 0
+        return _resume_all(cfg)
     if args.action == "audit":
         state = load_autotune(cfg)
         reports = scan_new_system_panics_or_jetsams(state)
@@ -167,6 +173,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     result = run_selftest(cfg)
     print(json.dumps(result, indent=2))
     return 0 if result["selftest"] else 1
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    """Run the asmg command."""
+    args = _parser().parse_args(argv)
+    try:
+        cfg = GovernorConfig.load(config_path=args.config, state_dir=args.state_dir)
+    except ConfigError as exc:
+        print(f"asmg: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        return _dispatch(args, cfg)
+    except KeyboardInterrupt:  # the normal way to end a dry run or a wait
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

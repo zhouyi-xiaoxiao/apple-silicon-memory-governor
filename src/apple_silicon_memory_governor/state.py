@@ -97,13 +97,18 @@ def load_paused_state(cfg: GovernorConfig, recover_on_corrupt: bool = False) -> 
     """Load pause records and upgrade legacy PID-to-timestamp mappings.
 
     A corrupt file is moved aside (never deleted) so it can be inspected and
-    so the next write starts clean. ``recover_on_corrupt`` is accepted for
-    backwards compatibility and has no effect.
+    so the next write starts clean. A file that cannot be opened raises
+    ``OSError``: going on without it would strand the workers listed there.
+    ``recover_on_corrupt`` is accepted for backwards compatibility and has no
+    effect.
     """
     path = cfg.path("paused_state.json")
-    if not path.exists():
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    loaded = _read_json(path)
+    except ValueError:
+        loaded = None
     if not isinstance(loaded, dict):
         try:
             os.replace(path, path.with_name(f"{path.name}.corrupt-{int(time.time())}"))
@@ -174,7 +179,9 @@ def append_history(cfg: GovernorConfig, telemetry: dict[str, Any], event: str = 
                "wired_gb": telemetry.get("wired_projected_gb"),
                "swap_gb": telemetry.get("swap_used_gb"),
                "seg_pct": telemetry.get("compressor_segment_pct"),
-               "stall_s": telemetry.get("loop_stall_sec")}
+               "stall_s": telemetry.get("loop_stall_sec"),
+               "swapins_per_sec": telemetry.get("swapins_per_sec"),
+               "vm_pressure_level": telemetry.get("vm_pressure_level")}
         if event:
             row["event"] = event
         with path.open("a", encoding="utf-8") as handle:

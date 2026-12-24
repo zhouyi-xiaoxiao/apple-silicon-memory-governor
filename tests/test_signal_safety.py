@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from apple_silicon_memory_governor import cli, signals
 from apple_silicon_memory_governor.config import GovernorConfig
+from apple_silicon_memory_governor.policy import GuardController
 from apple_silicon_memory_governor.state import atomic_write_json, load_paused_state
 
 MOD = "apple_silicon_memory_governor"
@@ -110,6 +111,32 @@ class StrandedGroupTests(SafetyCase):
         self.assertTrue(wait_for(lambda: not state_of(child_pid).startswith("T")))
         self.assertEqual(load_paused_state(self.cfg), {})
 
+    def test_the_rest_of_the_group_wakes_up_when_only_its_worker_is_terminated(self):
+        """Paused as a group, but at kill time ps was too slow to confirm the group."""
+        leader = self.spawn(FAMILY, stdout=subprocess.PIPE)
+        child_pid, paused = int(leader.stdout.readline()), {}
+        self.assertTrue(signals.pause_worker(self.row(leader.pid), self.cfg, paused)["group_stopped"])
+        self.assertTrue(wait_for(lambda: state_of(child_pid).startswith("T")))
+        controller = GuardController()
+        red = {"telemetry_valid": True, "compressor_segment_pct": 91.0, "swap_used_gb": 0.0}
+        with patch(MOD + ".signals.find_batch_workers", side_effect=lambda *a, **k: [self.row(leader.pid)]), \
+                patch(MOD + ".signals.is_safe_group", return_value=False):
+            steps = [signals.guard_step(self.cfg, red, controller, paused, dry_run=False) for _ in range(3)]
+        self.assertEqual(steps[2].get("killed_pid"), leader.pid)
+        self.assertTrue(wait_for(lambda: not state_of(child_pid).startswith("T"), timeout=10.0))
+        self.assertEqual((paused, load_paused_state(self.cfg)), ({}, {}))
+
+    def test_a_group_wakes_up_although_the_pid_of_its_worker_was_reused(self):
+        """The worker was not the group leader, so its number says nothing about the group."""
+        leader = self.spawn(FAMILY, stdout=subprocess.PIPE)
+        child_pid = int(leader.stdout.readline())
+        paused = {}
+        self.assertIsNotNone(signals.pause_worker(self.row(child_pid), self.cfg, paused))
+        self.assertTrue(wait_for(lambda: state_of(leader.pid).startswith("T")))
+        paused[child_pid]["start_time"] = OTHER_TIME  # looks like a stranger now
+        self.assertEqual(signals.resume_all_paused(self.cfg, paused), 1)
+        self.assertTrue(wait_for(lambda: not state_of(leader.pid).startswith("T"), timeout=10.0))
+
     def test_an_empty_group_is_simply_forgotten(self):
         child = self.spawn()
         signals.pause_worker(self.row(child.pid), self.cfg, {})
@@ -117,6 +144,87 @@ class StrandedGroupTests(SafetyCase):
         child.wait(timeout=90)
         self.assertEqual(signals.resume_all_paused(self.cfg), 0)
         self.assertEqual(load_paused_state(self.cfg), {})
+
+
+class TimeLimitTests(SafetyCase):
+    """No pause outlasts max_pause_sec, whatever else has stopped working."""
+
+    def step_at(self, child, paused, now):
+        return signals.guard_step(self.cfg, {"telemetry_valid": False}, GuardController(), paused,
+                                  dry_run=False, now=now)
+
+    def paused_child(self):
+        child, paused = self.spawn(), {}
+        self.assertIsNotNone(signals.pause_worker(self.row(child.pid), self.cfg, paused))
+        self.assertTrue(wait_for(lambda: state_of(child.pid).startswith("T")))
+        return child, paused
+
+    def test_when_ps_does_not_answer(self):
+        child, paused = self.paused_child()
+        start = paused[child.pid]["paused_at"]
+        with patch(MOD + ".signals._ps", return_value=b""):
+            self.assertEqual(self.step_at(child, paused, start + 1)["resumed_pids"], [])
+            late = self.step_at(child, paused, start + self.cfg.max_pause_sec + 1)
+        self.assertEqual(late["resumed_pids"], [child.pid])
+        self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
+        self.assertEqual(load_paused_state(self.cfg), {})
+
+    def test_when_the_clock_was_set_back(self):
+        child, paused = self.paused_child()
+        step = self.step_at(child, paused, paused[child.pid]["paused_at"] - 3600)
+        self.assertEqual(step["resumed_pids"], [child.pid])
+        self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
+
+
+class TimeZoneTests(SafetyCase):
+    """Start times are compared as text. The zone may differ: a laptop that travels, a shell with TZ set."""
+
+    @staticmethod
+    def zone(name):
+        return patch.dict(os.environ, {"TZ": name})
+
+    def test_a_worker_is_resumed_after_the_time_zone_changed(self):
+        child = self.spawn()
+        with self.zone("AAA-3"):
+            signals.pause_worker(self.row(child.pid), self.cfg, {})
+        self.assertTrue(wait_for(lambda: state_of(child.pid).startswith("T")))
+        with self.zone("BBB+5"):
+            self.assertEqual(signals.resume_all_paused(self.cfg), 1)
+        self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
+
+    def test_a_lease_is_recognised_from_another_time_zone(self):
+        child = self.spawn()
+        with self.zone("AAA-3"):
+            lease = {"pid": child.pid, "need_gb": 3.0, "role": "running",
+                     "start_time": signals.start_time_for_record(child.pid)}
+        atomic_write_json(self.cfg.path("lease-1.json"), lease)
+        with self.zone("BBB+5"):
+            self.assertIn(child.pid, [row["pid"] for row in signals.find_batch_workers(self.cfg) if row["leased"]])
+
+    def test_a_record_in_local_time_from_0_1_1_is_still_resumed(self):
+        child = self.spawn()
+        paused = {}
+        signals.pause_worker(self.row(child.pid), self.cfg, paused)
+        self.assertTrue(wait_for(lambda: state_of(child.pid).startswith("T")))
+        with self.zone("AAA-3"):
+            paused[child.pid]["start_time"] = subprocess.run(
+                ["ps", "-p", str(child.pid), "-o", "lstart="], stdout=subprocess.PIPE,
+                env={**os.environ, "LC_ALL": "C"}, check=True).stdout.decode()
+            self.assertEqual(signals.resume_all_paused(self.cfg, paused), 1)
+        self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
+
+
+class ProtectionTests(SafetyCase):
+    def test_a_process_whose_arguments_are_unknown_counts_as_protected(self):
+        cfg = GovernorConfig(physical_memory_gb=16, state_dir=self.cfg.state_dir,
+                             protected_arg_substrings=("keep-me",))
+        with patch(MOD + ".signals._ps", side_effect=[b"/opt/bin/python3\n", b""]):
+            self.assertTrue(signals.is_protected(5, cfg))
+        with patch(MOD + ".signals._ps", side_effect=[b"/opt/bin/python3\n", b"python3 train.py\n"]):
+            self.assertFalse(signals.is_protected(5, cfg))
+        # Nothing to look for in the arguments: a slow ps changes nothing.
+        with patch(MOD + ".signals._ps", side_effect=[b"/opt/bin/python3\n", b""]):
+            self.assertFalse(signals.is_protected(5, self.cfg))
 
 
 class InterruptedPauseTests(SafetyCase):
@@ -163,6 +271,21 @@ class SingleGuardTests(SafetyCase):
         os.close(again)
         self.assertEqual(signals.resume_all_paused(self.cfg), 1)
 
+    def test_resume_all_does_not_rewrite_the_records_of_a_running_guard(self):
+        """It could drop a record that the guard is adding at that moment."""
+        child = self.spawn()
+        signals.pause_worker(self.row(child.pid), self.cfg, {})
+        before = load_paused_state(self.cfg)
+        guard = signals.acquire_guard_lock(self.cfg)
+        for expected in (before, {}):  # while a guard runs, and after it is gone
+            os.kill(child.pid, signal.SIGSTOP)
+            with patch("builtins.print"):
+                self.assertEqual(cli.main(["resume-all", "--state-dir", self._tmp.name]), 0)
+            self.assertTrue(wait_for(lambda: not state_of(child.pid).startswith("T"), timeout=10.0))
+            self.assertEqual(load_paused_state(self.cfg), expected)
+            if expected:
+                os.close(guard)
+
     def test_dry_run_needs_no_lock(self):
         held = signals.acquire_guard_lock(self.cfg)
         self.addCleanup(os.close, held)
@@ -186,6 +309,30 @@ class LeaseIdentityTests(SafetyCase):
         # Left behind by a killed governed-run, PID since given to a stranger:
         self.assertEqual(self.candidates(**dict(lease, start_time=OTHER_TIME)), [])
         self.assertEqual(self.candidates(**dict(lease, start_time="")), [])
+
+    def test_a_job_behind_a_shell_script_comes_before_an_unrelated_process(self):
+        """The shell that governed-run started is protected; its large child is the job."""
+        def row(pid, pgid, rss):
+            return {"pid": pid, "ppid": 1, "pgid": pgid, "uid": os.getuid(), "state": "S", "is_stopped": False,
+                    "rss_gb": rss, "elapsed": "01:00", "start_time": f"Mon Jan 5 09:00:{pid % 60:02d} 2026",
+                    "comm": "x"}
+        script, trainer, helper, stranger = row(900001, 900001, 0.01), row(900002, 900001, 3.0), \
+            row(900003, 900001, 0.1), row(900004, 900004, 9.0)
+        lease = {"pid": script["pid"], "need_gb": 3.0, "role": "running", "start_time": script["start_time"]}
+        with patch(MOD + ".signals._process_rows", return_value=[script, trainer, helper, stranger]), \
+                patch(MOD + ".signals.read_active_leases", return_value={"leases": [lease]}), \
+                patch(MOD + ".signals.is_protected", side_effect=lambda pid, cfg: pid == script["pid"]):
+            order = [item["pid"] for item in signals.find_batch_workers(self.cfg)]
+        self.assertEqual(order, [trainer["pid"], stranger["pid"]])  # the small helper is no candidate
+
+    def test_a_minimum_size_out_of_reach_leaves_only_governed_jobs(self):
+        """The documented way to keep the guard away from everything else."""
+        child = self.spawn()
+        lease = {"pid": child.pid, "need_gb": 1.0, "role": "running",
+                 "start_time": self.row(child.pid)["start_time"]}
+        atomic_write_json(self.cfg.path("lease-1.json"), lease)
+        self.cfg.min_worker_rss_gb = 9999.0
+        self.assertEqual([row["pid"] for row in signals.find_batch_workers(self.cfg)], [child.pid])
 
     def test_the_waiting_wrapper_itself_is_not_a_worker(self):
         child = self.spawn()

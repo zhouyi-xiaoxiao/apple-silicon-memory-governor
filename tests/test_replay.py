@@ -94,6 +94,13 @@ class ConstructedRampTests(unittest.TestCase):
                 self.assertIn("kill", kinds)
                 self.assertEqual(paused, 0)  # nothing is left stopped when the ramp is over
 
+    def test_kill_lines_out_of_reach_mean_pause_only(self):
+        for ram in SIZES:
+            cfg = config(ram, kill_swap_gb=9999.0, kill_seg_pct=999.0)
+            samples = [dict(row, compressor_segment_pct=99.0) for row in ramp(ram)[1]]
+            self.assertEqual({kind for _, kind in replay(samples, cfg)[0]}, {"pause"})
+            self.assertEqual(cfg.pause_swap_gb, config(ram).pause_swap_gb)
+
     def test_0_1_1_slept_through_the_same_ramps(self):
         for ram in (8, 16, 24, 36):
             _, samples = ramp(ram)

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from .config import GovernorConfig
-from .policy import evaluate_zone, is_storm_sample
+from .policy import CRITICAL, evaluate_zone, is_storm_sample, kernel_pressure_level
 from .probes import read_vm_telemetry
 from .signals import outstanding_reservations, start_time_for_record
 from .state import atomic_write_json
@@ -65,12 +65,12 @@ def evaluate_admission(need_gb: float, metrics: dict[str, Any], cfg: GovernorCon
     valid = bool(metrics.get("telemetry_valid"))
     committed = float(metrics.get("effective_committed_gb", 0.0))
     projected = committed + reserved_gb + need
-    zone = evaluate_zone(metrics, cfg) if valid else "BLACKOUT"
+    zone = evaluate_zone(metrics, cfg)
     if need > limit:
         reason = "exceeds_pool"
     elif not valid:
         reason = "telemetry_unavailable"
-    elif zone in {"ORANGE_PAUSE", "RED_KILL"}:
+    elif zone in {"ORANGE_PAUSE", "RED_KILL"} or kernel_pressure_level(metrics) >= CRITICAL:
         reason = "pressure"
     elif is_storm_sample(metrics, cfg):
         reason = "swap_storm"

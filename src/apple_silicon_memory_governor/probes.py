@@ -1,6 +1,7 @@
 """Portable, defensive macOS memory and Metal telemetry probes."""
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
@@ -11,11 +12,12 @@ from typing import Any, Mapping, Optional
 
 from .config import GovernorConfig
 
-_IOREG_CACHE: dict[str, float] = {"ts": 0.0, "alloc": 0.0, "inuse": 0.0}
+_IOREG_CACHE: dict[str, float] = {"ts": 0.0, "alloc": 0.0, "inuse": 0.0, "charged_gb": 0.0}
 _SWAP_COUNTERS: dict[str, float] = {}
 _PAGE_RE = re.compile(r"^([^:]+):\s*([0-9]+)", re.MULTILINE)
 _ALLOC_RE = re.compile(r"\"?Alloc system memory\"?\s*=\s*([0-9]+)")
 _IN_USE_RE = re.compile(r"\"?In use system memory\"?\s*=\s*([0-9]+)")
+_GPU_CLIENT_RE = re.compile(r'"IOUserClientCreator" = "pid ([0-9]+),')
 
 #: Swap files live on their own APFS volume; older layouts used the second path.
 SWAP_DIRECTORIES = (Path("/System/Volumes/VM"), Path("/private/var/vm"))
@@ -156,14 +158,19 @@ def probe_kernel_sysctls(timeout: float = 2.0) -> dict[str, Any]:
 
 
 def probe_ioreg() -> dict[str, Any]:
-    """Read IOAccelerator allocation, retaining a 30-second last-good sample."""
-    raw = run_bytes(["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+    """Read IOAccelerator allocation, retaining a 30-second last-good sample.
+
+    ``gpu_charged_gb`` is what the processes that use the GPU are charged for.
+    """
+    raw = run_bytes(["ioreg", "-r", "-d", "2", "-l", "-w", "0", "-c", "IOAccelerator"])
     decoded = raw.decode("utf-8", "replace")
     allocated = [int(value) for value in _ALLOC_RE.findall(decoded)]
     in_use = [int(value) for value in _IN_USE_RE.findall(decoded)]
     now = time.monotonic()
     if allocated and in_use:
-        _IOREG_CACHE.update(ts=now, alloc=float(sum(allocated)), inuse=float(sum(in_use)))
+        clients = {int(pid) for pid in _GPU_CLIENT_RE.findall(decoded)}
+        _IOREG_CACHE.update(ts=now, alloc=float(sum(allocated)), inuse=float(sum(in_use)),
+                            charged_gb=sum(process_footprint_gb(pid) or 0.0 for pid in clients))
         valid = True
     else:
         valid = bool(_IOREG_CACHE["ts"]) and now - _IOREG_CACHE["ts"] <= 30.0
@@ -173,6 +180,7 @@ def probe_ioreg() -> dict[str, Any]:
         "gpu_alloc_gb": alloc / GIB,
         "gpu_in_use_gb": inuse / GIB,
         "gpu_idle_gb": max(0.0, (alloc - inuse) / GIB),
+        "gpu_charged_gb": _IOREG_CACHE["charged_gb"] if valid else 0.0,
         "gpu_valid": valid,
         "wired_metal_valid": valid,
         "gpu_sample_age_s": None if not _IOREG_CACHE["ts"] else now - _IOREG_CACHE["ts"],
@@ -189,15 +197,19 @@ def compute_wired_projected_gb(wired: float, gpu_alloc: float,
                min(wired + gpu_idle, max(wired, gpu_alloc + min(wired, 4.5))))
 
 
-def compute_committed_gb(wired: float, anonymous: float, wired_projected: float,
-                         compressor: float, swap: float) -> float:
-    """Memory that is spoken for, in RAM and in swap.
+def process_footprint_gb(pid: int) -> Optional[float]:
+    """Memory charged to one process of this user, or ``None`` if unknown.
 
-    An idle Metal buffer is pageable, so it is already part of ``anonymous``;
-    while the GPU works on it, it is part of ``wired``. Taking the larger of
-    the two views counts it once.
+    Unlike the resident size it includes compressed, swapped and GPU memory
+    and leaves out mapped files, just like ``effective_committed_gb``.
     """
-    return max(wired + anonymous, wired_projected) + compressor + swap
+    usage = (ctypes.c_uint64 * 12)()  # struct rusage_info_v0: a 16-byte UUID and ten counters
+    try:
+        if ctypes.CDLL(None).proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
+            return None
+    except (AttributeError, OSError):  # not macOS
+        return None
+    return usage[9] / GIB  # ri_phys_footprint
 
 
 def _swap_directory() -> Optional[Path]:
@@ -278,7 +290,11 @@ def read_vm_telemetry(sample_dt: float = 0.3, loop_stall_sec: float = 0.0,
     swap_gb = kernel["swap_used_bytes"] / GIB
     projected = compute_wired_projected_gb(wired, metal["gpu_alloc_gb"],
                                            metal["gpu_in_use_gb"], metal["gpu_valid"])
-    committed = compute_committed_gb(wired, anonymous, projected, compressor, swap_gb)
+    # Idle GPU memory that a process is charged for is in the anonymous or the
+    # compressed pages. A model mapped from its file is charged to nobody: its
+    # pages can be dropped now, but all have to come back when the model runs.
+    idle_mapped = max(0.0, projected - wired - metal["gpu_charged_gb"])
+    committed = wired + anonymous + compressor + swap_gb + idle_mapped
     return {
         "schema_version": 2, "ts_epoch": time.time(),
         "telemetry_valid": bool(memory["valid"] and kernel["sysctl_valid"]),
@@ -286,6 +302,7 @@ def read_vm_telemetry(sample_dt: float = 0.3, loop_stall_sec: float = 0.0,
         "wired_system_gb": wired, "wired_metal_gb": projected,
         "wired_projected_gb": projected, "anonymous_gb": anonymous,
         "gpu_alloc_gb": metal["gpu_alloc_gb"], "gpu_in_use_gb": metal["gpu_in_use_gb"],
+        "gpu_idle_mapped_gb": idle_mapped,
         "gpu_valid": metal["gpu_valid"], "compressor_gb": compressor,
         "compressor_segment_pct": kernel["compressor_segment_pct"],
         "compressor_pct_source": kernel["compressor_pct_source"],

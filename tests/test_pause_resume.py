@@ -3,6 +3,7 @@
 These tests signal only short-lived child processes that they spawn
 themselves; worker discovery is always patched to that child.
 """
+import errno
 import json
 import os
 import signal
@@ -137,7 +138,7 @@ class LstartParsingTests(unittest.TestCase):
             me = [r for r in signals._process_rows() if r["pid"] == os.getpid()]
         self.assertEqual(len(me), 1)
         raw = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "lstart="],
-                             stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"},
+                             stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
                              check=False).stdout.decode()
         self.assertEqual(len(me[0]["start_time"].split()), signals.LSTART_TOKENS)
         self.assertEqual(me[0]["start_time"], " ".join(raw.split()))
@@ -412,6 +413,15 @@ class AtomicWriteTests(unittest.TestCase):
         self.assertEqual(load_paused_state(cfg), {})
         self.assertFalse(cfg.path("paused_state.json").exists())
         self.assertEqual(len(list(self.dir.glob("paused_state.json.corrupt-*"))), 1)
+
+    def test_pause_state_that_cannot_be_opened_is_an_error_and_stays_in_place(self):
+        """Being out of file descriptors does not mean that nothing is paused."""
+        cfg = GovernorConfig(state_dir=self.dir)
+        save_paused_state(cfg, {7: {"pid": 7, "start_time": "Sun Dec 13 01:27:04 2026"}})
+        with patch.object(Path, "read_text", side_effect=OSError(errno.ENFILE, "file table overflow")):
+            with self.assertRaises(OSError):
+                load_paused_state(cfg)
+        self.assertEqual(list(load_paused_state(cfg)), [7])
 
 
 class PolicyDebounceTests(unittest.TestCase):

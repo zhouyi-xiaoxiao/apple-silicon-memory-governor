@@ -29,12 +29,13 @@ class SelftestTests(unittest.TestCase):
         self.cfg = GovernorConfig(physical_memory_gb=16, state_dir=Path(tempfile.gettempdir()) / "asmg-unused")
 
     def run_with(self, vm=GOOD_VM, kernel=GOOD_KERNEL, gpu=GOOD_GPU, volume=Path("/"), pause=PASS,
-                 platform="darwin"):
+                 footprint=0.02, platform="darwin"):
         with patch(MOD + ".probe_vm_stat", return_value=vm), \
                 patch(MOD + ".probe_kernel_sysctls", return_value=kernel), \
                 patch(MOD + ".probe_ioreg", return_value=gpu), \
                 patch(MOD + "._swap_directory", return_value=volume), \
                 patch(MOD + "._disk_free_gb", return_value=100.0), \
+                patch(MOD + ".process_footprint_gb", return_value=footprint), \
                 patch(MOD + ".check_pause_resume", return_value=pause):
             result = selftest.run_selftest(self.cfg, platform=platform)
         return result["selftest"], {check["name"]: check["status"] for check in result["checks"]}
@@ -43,7 +44,7 @@ class SelftestTests(unittest.TestCase):
         passed, checks = self.run_with()
         self.assertTrue(passed)
         self.assertEqual(set(checks.values()), {"ok"})
-        self.assertEqual(len(checks), 8)
+        self.assertEqual(len(checks), 9)
 
     def test_each_unreadable_or_implausible_probe_fails(self):
         broken = {
@@ -56,6 +57,7 @@ class SelftestTests(unittest.TestCase):
             "pressure_level": [{"kernel": dict(GOOD_KERNEL, vm_pressure_level=0)}],
             "gpu": [{"gpu": dict(GOOD_GPU, gpu_alloc_gb=900.0)}],
             "swap_volume": [{"volume": None}],
+            "footprint": [{"footprint": None}, {"footprint": 0.0}, {"footprint": 99.0}],
             "pause_resume": [{"pause": dict(PASS, status="failed")}],
         }
         for name, cases in broken.items():
@@ -94,6 +96,12 @@ class SelftestTests(unittest.TestCase):
         with patch("os.killpg"):
             result = selftest.check_pause_resume(timeout=2.0)
         self.assertEqual(result["status"], "failed")
+
+    def test_a_silent_ps_is_named_as_the_reason(self):
+        with patch("apple_silicon_memory_governor.signals._ps", return_value=b""):
+            result = selftest.check_pause_resume(timeout=0.2)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("ps did not answer", result["detail"])
 
     def test_exit_code(self):
         for passed, code in ((True, 0), (False, 1)):

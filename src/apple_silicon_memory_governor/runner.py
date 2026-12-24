@@ -10,7 +10,8 @@ import time
 from typing import Optional
 
 from .admission import ON_TIMEOUT, REFUSE, Admission, admit
-from .cli import add_common_options, need_gb_argument, seconds_argument
+from .cli import (EXIT_INTERRUPTED, EXIT_USAGE, add_common_options, need_gb_argument,
+                  seconds_argument)
 from .config import ConfigError, GovernorConfig
 from .signals import start_time_for_record
 from .state import atomic_write_json
@@ -126,9 +127,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         cfg = GovernorConfig.load(config_path=args.config, state_dir=args.state_dir)
     except ConfigError as exc:
         _say(str(exc))
-        return 2
-    rc = run_command(args.command, args.need_gb, cfg, args.lean_max_mb,
-                     wait_sec=args.wait_sec, on_timeout=args.on_timeout)
+        return EXIT_USAGE
+    try:
+        rc = run_command(args.command, args.need_gb, cfg, args.lean_max_mb,
+                         wait_sec=args.wait_sec, on_timeout=args.on_timeout)
+    except KeyboardInterrupt:  # only while waiting; a running command gets the signal itself
+        _say("interrupted, not started")
+        return EXIT_INTERRUPTED
     return 128 + (-rc) if rc < 0 else rc
 
 

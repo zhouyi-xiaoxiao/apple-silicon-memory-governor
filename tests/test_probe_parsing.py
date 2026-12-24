@@ -1,10 +1,14 @@
 """Probe output from different macOS versions, and swap rates."""
+import contextlib
+import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_memory_governor import probes
+from apple_silicon_memory_governor import cli, probes
 from apple_silicon_memory_governor.config import GovernorConfig
 
 MOD = "apple_silicon_memory_governor.probes"
@@ -86,6 +90,12 @@ class SysctlTests(unittest.TestCase):
             cfg = GovernorConfig(physical_memory_gb=16, state_dir=Path(tempfile.gettempdir()))
             self.assertFalse(probes.read_vm_telemetry(0.0, cfg=cfg)["telemetry_valid"])
 
+    def test_status_does_not_call_an_unreadable_machine_green(self):
+        out = io.StringIO()
+        with fake_run(b"", (b"",), b""), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["status"]), 0)
+        self.assertEqual(out.getvalue(), "BLACKOUT\n")
+
     def test_probes_run_in_the_c_locale(self):
         out = probes.run_bytes(["/bin/sh", "-c", "printf %s \"$LC_ALL\""])
         self.assertEqual(out, b"C")
@@ -95,7 +105,7 @@ class GpuTests(unittest.TestCase):
     def setUp(self):
         saved = dict(probes._IOREG_CACHE)
         self.addCleanup(probes._IOREG_CACHE.update, saved)
-        probes._IOREG_CACHE.update(ts=0.0, alloc=0.0, inuse=0.0)
+        probes._IOREG_CACHE.update(ts=0.0, alloc=0.0, inuse=0.0, charged_gb=0.0)
 
     def test_the_accelerator_is_asked_directly(self):
         """0.1.1 dumped the whole registry (1.6-2.5 s here) inside a 2 s limit."""
@@ -104,13 +114,34 @@ class GpuTests(unittest.TestCase):
         self.assertEqual((gpu["gpu_alloc_gb"], gpu["gpu_in_use_gb"], gpu["gpu_valid"]), (2.0, 1.0, True))
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(len(commands), 1)
-        self.assertIn("IOAccelerator", commands[0])
-        self.assertNotIn("-l", commands[0])
+        self.assertEqual(commands[0][-2:], ["-c", "IOAccelerator"])
+        self.assertIn("-r", commands[0])  # without it the whole registry is printed
 
     def test_no_gpu_is_reported_as_such(self):
         with fake_run(gpu=b""):
             gpu = probes.probe_ioreg()
         self.assertEqual((gpu["gpu_alloc_gb"], gpu["gpu_valid"]), (0.0, False))
+
+
+class FootprintTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_the_memory_of_an_own_child_is_seen(self):
+        child = subprocess.Popen(
+            [sys.executable, "-c", "data = b'x' * (300 << 20); print('ready', flush=True); input()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(child.stdout.readline(), b"ready\n")
+            used = probes.process_footprint_gb(child.pid)
+        finally:
+            child.communicate(b"\n")
+        self.assertGreater(used, 300 / 1024)
+        self.assertLess(used, 1.0)
+
+    def test_no_answer_is_not_zero(self):
+        self.assertIsNone(probes.process_footprint_gb(2 ** 31 - 1))  # no such process
+        for error in (OSError, AttributeError):  # other systems do not have the call
+            with patch(MOD + ".ctypes.CDLL", side_effect=error):
+                self.assertIsNone(probes.process_footprint_gb(1))
 
 
 class TelemetryTests(unittest.TestCase):
@@ -124,16 +155,29 @@ class TelemetryTests(unittest.TestCase):
         self.addCleanup(restore)
         probes._SWAP_COUNTERS.clear()
 
-    def test_committed_counts_ram_and_swap_once(self):
-        with fake_run():
+    def committed(self, idle_gpu, footprints):
+        """8 GB idle in the GPU driver, next to 12 GB that vm_stat and sysctl see."""
+        gpu = GPU.replace(b"=2147483648", b"=%d" % ((1 + idle_gpu) * GIB)) + b"".join(
+            b'\n  "IOUserClientCreator" = "pid %d, x"' % pid for pid in footprints)
+        with fake_run(gpu=gpu), patch(MOD + ".process_footprint_gb", side_effect=footprints.get):
             metrics = probes.read_vm_telemetry(0.0, cfg=self.cfg)
-        # wired 2 + anonymous 3 + compressor 1 + swap 6; file cache is not counted
-        self.assertAlmostEqual(metrics["effective_committed_gb"], 12.0)
-        self.assertAlmostEqual(metrics["headroom_gb"], 11.75)
+        self.assertAlmostEqual(metrics["effective_committed_gb"], 12.0 + metrics["gpu_idle_mapped_gb"])
+        self.assertAlmostEqual(metrics["headroom_gb"], 23.75 - metrics["effective_committed_gb"])
+        return metrics["effective_committed_gb"]
 
-    def test_idle_gpu_memory_is_not_added_twice(self):
-        self.assertEqual(probes.compute_committed_gb(9.0, 45.0, 62.0, 17.0, 1.0), 80.0)
-        self.assertEqual(probes.compute_committed_gb(60.0, 10.0, 62.0, 17.0, 1.0), 88.0)
+    def test_committed_counts_ram_and_swap_once(self):
+        # wired 2 + anonymous 3 + compressor 1 + swap 6; file cache is not counted
+        self.assertAlmostEqual(self.committed(0, {}), 12.0)
+
+    def test_an_idle_model_read_into_memory_is_not_added_twice(self):
+        """Its process is charged for it, so it is in the anonymous or compressed pages."""
+        self.assertAlmostEqual(self.committed(8, {101: 8.5, 102: 0.3}), 12.0)
+
+    def test_an_idle_model_mapped_from_its_file_is_added(self):
+        """Nobody is charged for it, so nothing else in the sum contains it."""
+        self.assertAlmostEqual(self.committed(8, {101: 0.0, 102: 0.0}), 20.0)
+        self.assertAlmostEqual(self.committed(8, {101: 0.5, 102: None}), 19.5)  # 102 belongs to root
+        self.assertAlmostEqual(self.committed(8, {}), 20.0)  # nobody is named: assume the worse
 
     def test_rate_counts_pages_read_not_growth_of_used_swap(self):
         with fake_run(vm_stat=(VM_STAT % (100, 50), VM_STAT % (100100, 50))), \
