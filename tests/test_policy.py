@@ -4,7 +4,7 @@ from apple_silicon_memory_governor.policy import GuardController, evaluate_zone
 
 class PolicyTests(unittest.TestCase):
     def setUp(self):
-        self.cfg = GovernorConfig(state_dir='/tmp/asmg-test')
+        self.cfg = GovernorConfig(physical_memory_gb=128, state_dir='/tmp/asmg-test')
     def metrics(self, seg=0, swap=0, wired=0, valid=True):
         return {'telemetry_valid': valid, 'compressor_segment_pct': seg, 'swap_used_gb': swap, 'wired_projected_gb': wired, 'disk_free_gb': 100}
     def test_green(self): self.assertEqual(evaluate_zone(self.metrics(), self.cfg), 'GREEN')
@@ -14,6 +14,7 @@ class PolicyTests(unittest.TestCase):
     def test_red(self): self.assertEqual(evaluate_zone(self.metrics(seg=90), self.cfg), 'RED_KILL')
     def test_wired_never_red(self): self.assertNotEqual(evaluate_zone(self.metrics(wired=200), self.cfg), 'RED_KILL')
     def test_blackout(self): self.assertEqual(GuardController().step(self.metrics(valid=False), self.cfg)['zone'], 'BLACKOUT')
+    def test_unreadable_is_not_green(self): self.assertEqual(evaluate_zone(self.metrics(valid=False), self.cfg), 'BLACKOUT')
     def test_red_streak(self):
         c = GuardController()
         for _ in range(2): c.step(self.metrics(seg=90), self.cfg, now=100)

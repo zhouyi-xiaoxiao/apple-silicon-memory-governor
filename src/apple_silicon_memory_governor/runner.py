@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import signal
 import subprocess
@@ -10,10 +9,15 @@ import sys
 import time
 from typing import Optional
 
-from .config import GovernorConfig
-from .probes import read_vm_telemetry
-from .policy import evaluate_zone
+from .admission import ON_TIMEOUT, REFUSE, Admission, admit
+from .cli import (EXIT_INTERRUPTED, EXIT_USAGE, add_common_options, need_gb_argument,
+                  seconds_argument)
+from .config import ConfigError, GovernorConfig
+from .signals import start_time_for_record
 from .state import atomic_write_json
+
+#: Exit code when the job was not started for lack of memory (EX_TEMPFAIL).
+EXIT_REFUSED = 75
 
 
 def inject_lean_mem_cap(command: list[str], max_mb: int) -> list[str]:
@@ -27,27 +31,36 @@ def inject_lean_mem_cap(command: list[str], max_mb: int) -> list[str]:
     return command
 
 
-def admit(need_gb: float, cfg: GovernorConfig) -> bool:
-    """Wait for non-red admission with a bounded one-hour fail-open policy."""
-    started = time.monotonic()
-    while True:
-        elapsed = time.monotonic() - started
-        metrics = read_vm_telemetry(0.0, cfg=cfg)
-        if evaluate_zone(metrics, cfg) != "RED_KILL":
-            return True
-        if elapsed >= 3600.0 or (elapsed >= 1800.0 and metrics.get("telemetry_valid")):
-            return True
-        time.sleep(min(5.0, max(0.1, 60.0 - elapsed % 60.0)))
+def _describe(decision: Admission) -> str:
+    return (f"needs {decision.need_gb:g} GB, {decision.committed_gb:.1f} GB in use, "
+            f"{decision.reserved_gb:.1f} GB reserved, limit {decision.limit_gb:g} GB "
+            f"({decision.reason})")
+
+
+def _say(message: str) -> None:
+    print(f"governed-run: {message}", file=sys.stderr, flush=True)
 
 
 def run_command(command: list[str], need_gb: float, cfg: GovernorConfig,
-                lean_max_mb: Optional[int] = None) -> int:
-    """Run a child in its own session and clean up its lease and process group."""
+                lean_max_mb: Optional[int] = None, wait_sec: Optional[float] = None,
+                on_timeout: str = REFUSE) -> int:
+    """Run a child in its own session and clean up its lease and process group.
+
+    Returns ``EXIT_REFUSED`` without starting anything when the job does not
+    fit within ``wait_sec`` and ``on_timeout`` is ``"refuse"``.
+    """
     if lean_max_mb:
         command = inject_lean_mem_cap(command, lean_max_mb)
-    admit(need_gb, cfg)
-    proc: Optional[subprocess.Popen[bytes]] = None
+    cfg.ensure_state_dir()
     lease = cfg.path(f"lease-{os.getpid()}.json")
+    decision = admit(need_gb, cfg, wait_sec=wait_sec, on_timeout=on_timeout, lease=lease,
+                     on_wait=lambda seen: _say("waiting: " + _describe(seen)))
+    if not decision:
+        _say("not started: " + _describe(decision))
+        return EXIT_REFUSED
+    if decision.forced:
+        _say("starting anyway (--on-timeout run): " + _describe(decision))
+    proc: Optional[subprocess.Popen[bytes]] = None
     forwarded = {"signal": None}
 
     def forward(signum: int, _frame: object) -> None:
@@ -63,8 +76,10 @@ def run_command(command: list[str], need_gb: float, cfg: GovernorConfig,
         signal.signal(sig, forward)
     try:
         proc = subprocess.Popen(command, start_new_session=True)
-        record = {"pid": proc.pid, "pgid": os.getpgid(proc.pid), "need_gb": need_gb,
-                  "start_time": "", "started_at": time.time(), "cmd": command}
+        # A new session leads its own group; asking would fail if it already ended.
+        record = {"pid": proc.pid, "pgid": proc.pid, "need_gb": need_gb,
+                  "start_time": start_time_for_record(proc.pid), "started_at": time.time(),
+                  "role": "running", "cmd": command}
         atomic_write_json(lease, record)
         return proc.wait()
     except FileNotFoundError:
@@ -91,9 +106,16 @@ def run_command(command: list[str], need_gb: float, cfg: GovernorConfig,
 
 def main(argv: Optional[list[str]] = None) -> int:
     """CLI entry point for governed-run."""
-    parser = argparse.ArgumentParser(prog="governed-run")
-    parser.add_argument("--need-gb", type=float, default=4.0)
-    parser.add_argument("--state-dir", default=None)
+    parser = argparse.ArgumentParser(
+        prog="governed-run", description="Start a command once the memory it needs is free. "
+        f"Exits {EXIT_REFUSED} without starting it when there is no room.")
+    parser.add_argument("--need-gb", type=need_gb_argument, default=4.0,
+                        help="memory the command needs, in GB (default 4)")
+    parser.add_argument("--wait-sec", type=seconds_argument, default=None,
+                        help="how long to wait for room (default 1800)")
+    parser.add_argument("--on-timeout", choices=ON_TIMEOUT, default=REFUSE,
+                        help="refuse (default) or run the command when the wait ends")
+    add_common_options(parser)
     parser.add_argument("--lean-max-mb", type=int, default=None)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -101,8 +123,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.command = args.command[1:]
     if not args.command:
         parser.error("a command is required after --")
-    cfg = GovernorConfig(state_dir=args.state_dir) if args.state_dir else GovernorConfig()
-    rc = run_command(args.command, args.need_gb, cfg, args.lean_max_mb)
+    try:
+        cfg = GovernorConfig.load(config_path=args.config, state_dir=args.state_dir)
+    except ConfigError as exc:
+        _say(str(exc))
+        return EXIT_USAGE
+    try:
+        rc = run_command(args.command, args.need_gb, cfg, args.lean_max_mb,
+                         wait_sec=args.wait_sec, on_timeout=args.on_timeout)
+    except KeyboardInterrupt:  # only while waiting; a running command gets the signal itself
+        _say("interrupted, not started")
+        return EXIT_INTERRUPTED
     return 128 + (-rc) if rc < 0 else rc
 
 

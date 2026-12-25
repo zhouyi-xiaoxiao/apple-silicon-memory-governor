@@ -11,17 +11,13 @@
 
 ## Start here
 
-Read `README.md` for the project scope, installation, usage, and limitations.
+Read `README.md` for the project scope, installation, usage, and limitations. `docs/THRESHOLDS.md` lists the defaults for each memory size and the reasons for them.
 
 ## Source and verification
 
 - Source tree: https://github.com/zhouyi-xiaoxiao/apple-silicon-memory-governor/tree/main
 - Issues: https://github.com/zhouyi-xiaoxiao/apple-silicon-memory-governor/issues
 - Citation metadata: `CITATION.cff`
-
-## Questions
-
-The README contains an answer-first FAQ grounded in the repository's source and tests.
 
 ## Related
 

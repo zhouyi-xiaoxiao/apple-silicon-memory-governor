@@ -1,0 +1,15 @@
+{"t": 0, "compressor_segment_pct": 22.82, "swap_used_gb": 4.65, "swapins_per_sec": 0.0}
+{"t": 11, "compressor_segment_pct": 18.87, "swap_used_gb": 4.65, "swapins_per_sec": 0.0}
+{"t": 12, "compressor_segment_pct": 19.29, "swap_used_gb": 4.65, "swapins_per_sec": 0.0}
+{"t": 14, "compressor_segment_pct": 19.74, "swap_used_gb": 4.65, "swapins_per_sec": 0.0}
+{"t": 15, "compressor_segment_pct": 20.21, "swap_used_gb": 4.65, "swapins_per_sec": 0.0}
+{"t": 17, "compressor_segment_pct": 21.4, "swap_used_gb": 6.54, "swapins_per_sec": 0.0}
+{"t": 18, "compressor_segment_pct": 22.21, "swap_used_gb": 9.78, "swapins_per_sec": 63.2}
+{"t": 20, "compressor_segment_pct": 22.44, "swap_used_gb": 12.51, "swapins_per_sec": 359.7}
+{"t": 21, "compressor_segment_pct": 22.62, "swap_used_gb": 14.93, "swapins_per_sec": 593.2}
+{"t": 23, "compressor_segment_pct": 22.97, "swap_used_gb": 18.47, "swapins_per_sec": 221.3}
+{"t": 25, "compressor_segment_pct": 23.43, "swap_used_gb": 21.31, "swapins_per_sec": 1114.9}
+{"t": 26, "compressor_segment_pct": 23.27, "swap_used_gb": 23.57, "swapins_per_sec": 2606.8}
+{"t": 28, "compressor_segment_pct": 22.88, "swap_used_gb": 24.54, "swapins_per_sec": 1030.0}
+{"t": 29, "compressor_segment_pct": 22.94, "swap_used_gb": 24.57, "swapins_per_sec": 3151.1}
+{"t": 59, "compressor_segment_pct": 22.94, "swap_used_gb": 23.63, "swapins_per_sec": 1468.8}

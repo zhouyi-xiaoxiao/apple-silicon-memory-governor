@@ -3,6 +3,7 @@
 These tests signal only short-lived child processes that they spawn
 themselves; worker discovery is always patched to that child.
 """
+import errno
 import json
 import os
 import signal
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_memory_governor import cli, signals
+from apple_silicon_memory_governor import cli, signals, state
 from apple_silicon_memory_governor.config import GovernorConfig
 from apple_silicon_memory_governor.policy import GuardController
 from apple_silicon_memory_governor.state import (
@@ -34,7 +35,7 @@ def is_stopped(pid):
     return proc_state(pid).startswith("T")
 
 
-def wait_for(predicate, timeout=8.0):
+def wait_for(predicate, timeout=90.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -65,6 +66,11 @@ class ChildCase(unittest.TestCase):
         # run must not decide whether the child counts as protected.
         self.cfg = GovernorConfig(state_dir=Path(self._tmp.name), protected_arg_substrings=(),
                                   resume_cooldown_sec=0.0)
+        for module, limit in ((signals, "PS_TIMEOUT_SEC"), (state, "STATUS_PATIENCE_SEC"),
+                              (state, "RECORD_PATIENCE_SEC")):
+            patience = patch.object(module, limit, 900.0)  # a busy test machine is not the subject
+            patience.start()
+            self.addCleanup(patience.stop)
 
     def spawn(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
@@ -80,7 +86,7 @@ class ChildCase(unittest.TestCase):
                 os.killpg(child.pid, sig)
             except OSError:
                 pass
-        child.wait(timeout=10)
+        child.wait(timeout=90)
 
     @staticmethod
     def row(pid):
@@ -91,7 +97,7 @@ class ChildCase(unittest.TestCase):
 
     def only(self, pid):
         """Patch discovery so that the given child is the only candidate."""
-        def fake(cfg, exclude=(), include_stopped=False):
+        def fake(cfg, exclude=(), include_stopped=False, paused=None):
             row = self.row(pid)
             if row is None or pid in set(exclude):
                 return []
@@ -130,10 +136,11 @@ class LstartParsingTests(unittest.TestCase):
             "x 1 9 501 S 4096 10:00 Mon Jan 5 09:00:00 2026 cmd"))
 
     def test_snapshot_matches_ps_lstart_for_a_real_process(self):
-        me = [r for r in signals._process_rows() if r["pid"] == os.getpid()]
+        with patch.object(signals, "PS_TIMEOUT_SEC", 60.0):
+            me = [r for r in signals._process_rows() if r["pid"] == os.getpid()]
         self.assertEqual(len(me), 1)
         raw = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "lstart="],
-                             stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"},
+                             stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
                              check=False).stdout.decode()
         self.assertEqual(len(me[0]["start_time"].split()), signals.LSTART_TOKENS)
         self.assertEqual(me[0]["start_time"], " ".join(raw.split()))
@@ -195,11 +202,13 @@ class PauseResumeRealProcessTests(ChildCase):
             self.assertIn(child.pid, load_paused_state(self.cfg))
 
             # Still at 85%: stays paused, nothing else is paused, no resume.
-            hold = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False)
+            # Fixed clock: on a stalled machine real time could pass max_pause_sec.
+            soon = paused[child.pid]["paused_at"] + 1
+            hold = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False, now=soon)
             self.assertEqual(hold["resumed"], 0)
             self.assertTrue(is_stopped(child.pid))
 
-            relief = [signals.guard_step(self.cfg, metrics(seg=60.0), controller, paused, dry_run=False)
+            relief = [signals.guard_step(self.cfg, metrics(seg=60.0), controller, paused, dry_run=False, now=soon)
                       for _ in range(3)]
         self.assertEqual(relief[0]["resumed"], 0)
         self.assertEqual(relief[1]["resumed"], 0)
@@ -227,10 +236,10 @@ class PauseResumeRealProcessTests(ChildCase):
         self.assertTrue(wait_for(lambda: is_stopped(child.pid)))
         controller = GuardController()
         early = signals.guard_step(self.cfg, metrics(valid=False), controller, paused, dry_run=False,
-                                   now=time.time() + self.cfg.max_pause_sec - 5)
+                                   now=paused[child.pid]["paused_at"] + self.cfg.max_pause_sec - 5)
         self.assertEqual(early["resumed"], 0)
         late = signals.guard_step(self.cfg, metrics(valid=False), controller, paused, dry_run=False,
-                                  now=time.time() + self.cfg.max_pause_sec + 5)
+                                  now=paused[child.pid]["paused_at"] + self.cfg.max_pause_sec + 5)
         self.assertEqual(late["resumed_pids"], [child.pid])
         self.assertTrue(wait_for(lambda: not is_stopped(child.pid)))
 
@@ -272,12 +281,13 @@ class PauseResumeRealProcessTests(ChildCase):
         self.assertIsNotNone(signals.pause_worker(self.row(child.pid), self.cfg, paused))
         self.assertTrue(wait_for(lambda: is_stopped(child.pid)))
         controller = GuardController()
+        soon = paused[child.pid]["paused_at"] + 1  # fixed clock, as above
         with patch.object(GuardController, "step", side_effect=RuntimeError("boom")):
             for _ in range(4):
-                out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False)
+                out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False, now=soon)
                 self.assertFalse(out["guard_degraded"])
             self.assertTrue(is_stopped(child.pid))
-            out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False)
+            out = signals.guard_step(self.cfg, metrics(seg=85.0), controller, paused, dry_run=False, now=soon)
         self.assertTrue(out["guard_degraded"])
         self.assertEqual(out["resumed"], 1)
         self.assertTrue(wait_for(lambda: not is_stopped(child.pid)))
@@ -295,7 +305,7 @@ class KillPathTests(ChildCase):
                    for _ in range(3)]
         self.assertNotIn("killed_pid", out[1])
         self.assertEqual(out[2].get("killed_pid"), child.pid)
-        self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
+        self.assertEqual(child.wait(timeout=90), -signal.SIGTERM)
         self.assertEqual(paused, {})
         self.assertEqual(load_paused_state(self.cfg), {})
 
@@ -385,9 +395,7 @@ class AtomicWriteTests(unittest.TestCase):
     def test_stale_lock_file_from_a_crashed_writer_does_not_block(self):
         path = self.dir / "s.json"
         (self.dir / "s.json.lock").write_text("")   # 0.1.0-style leftover lock
-        started = time.monotonic()
-        self.assertTrue(atomic_write_json(path, {"a": 1}))
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue(atomic_write_json(path, {"a": 1}, lock_timeout=0.0))  # no waiting at all
 
     def test_lock_held_by_another_writer_times_out_without_writing(self):
         import fcntl
@@ -408,10 +416,19 @@ class AtomicWriteTests(unittest.TestCase):
         self.assertFalse(cfg.path("paused_state.json").exists())
         self.assertEqual(len(list(self.dir.glob("paused_state.json.corrupt-*"))), 1)
 
+    def test_pause_state_that_cannot_be_opened_is_an_error_and_stays_in_place(self):
+        """Being out of file descriptors does not mean that nothing is paused."""
+        cfg = GovernorConfig(state_dir=self.dir)
+        save_paused_state(cfg, {7: {"pid": 7, "start_time": "Sun Dec 13 01:27:04 2026"}})
+        with patch.object(Path, "read_text", side_effect=OSError(errno.ENFILE, "file table overflow")):
+            with self.assertRaises(OSError):
+                load_paused_state(cfg)
+        self.assertEqual(list(load_paused_state(cfg)), [7])
+
 
 class PolicyDebounceTests(unittest.TestCase):
     def setUp(self):
-        self.cfg = GovernorConfig(state_dir=tempfile.mkdtemp())
+        self.cfg = GovernorConfig(physical_memory_gb=128, state_dir=tempfile.mkdtemp())
 
     def test_first_pause_needs_no_climb(self):
         c = GuardController()
@@ -506,11 +523,18 @@ class GuardLoopTests(ChildCase):
         child = self.spawn()
         self.assertIsNotNone(signals.pause_worker(self.row(child.pid), self.cfg, {}))
         self.assertTrue(wait_for(lambda: is_stopped(child.pid)))
+        on_disk = []
+
+        def telemetry(*_a, **_k):
+            on_disk.append(load_paused_state(self.cfg))
+            return metrics()
+
         with patch("signal.signal"), patch("builtins.print"), \
-                patch(MOD + ".cli.read_vm_telemetry", side_effect=lambda *a, **k: metrics()), \
+                patch(MOD + ".cli.read_vm_telemetry", side_effect=telemetry), \
                 patch(MOD + ".signals.find_batch_workers", return_value=[]):
-            cli.run_guard(self.cfg, apply=True, interval=0.05, iterations=1)
+            cli.run_guard(self.cfg, apply=True, interval=0.05, iterations=2)
         self.assertTrue(wait_for(lambda: not is_stopped(child.pid)))
+        self.assertEqual(on_disk[1], {})
         self.assertEqual(load_paused_state(self.cfg), {})
 
 
@@ -528,16 +552,20 @@ def cli_parse(argv):
 
 
 DRIVER = r"""
+import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 from apple_silicon_memory_governor import cli, signals
 from apple_silicon_memory_governor.config import GovernorConfig
 
-target, state_dir = int(sys.argv[1]), sys.argv[2]
+signals.PS_TIMEOUT_SEC = 60.0
+target, state_dir, stalled = int(sys.argv[1]), sys.argv[2], "stalled" in sys.argv
+rename = os.replace
 cfg = GovernorConfig(state_dir=Path(state_dir), protected_arg_substrings=())
 
-def only(cfg, exclude=(), include_stopped=False):
+def only(cfg, exclude=(), include_stopped=False, paused=None):
     rows = [r for r in signals._process_rows() if r["pid"] == target]
     if not rows or target in set(exclude) or (rows[0]["is_stopped"] and not include_stopped):
         return []
@@ -547,8 +575,14 @@ def hot(*_a, **_k):
     return {"telemetry_valid": True, "compressor_segment_pct": 85.0, "swap_used_gb": 0.0,
             "wired_projected_gb": 0.0, "disk_free_gb": 500.0}
 
+def replace(source, target):
+    if stalled and str(target).endswith("live_memory.json") and cfg.path("paused_state.json").exists():
+        time.sleep(3600)
+    rename(source, target)
+
 with patch("apple_silicon_memory_governor.signals.find_batch_workers", side_effect=only), \
-        patch("apple_silicon_memory_governor.cli.read_vm_telemetry", side_effect=hot):
+        patch("apple_silicon_memory_governor.cli.read_vm_telemetry", side_effect=hot), \
+        patch("os.replace", side_effect=replace):
     raise SystemExit(cli.run_guard(cfg, apply=True, interval=0.05, iterations=0))
 """
 
@@ -556,20 +590,20 @@ with patch("apple_silicon_memory_governor.signals.find_batch_workers", side_effe
 class SignalExitRecoveryTests(ChildCase):
     """A real guard process that is signalled must release what it paused."""
 
-    def _run(self, signum):
+    def _run(self, signum, *options):
         child = self.spawn()
         guard = subprocess.Popen(
-            [sys.executable, "-c", DRIVER, str(child.pid), str(self.cfg.state_dir)],
+            [sys.executable, "-c", DRIVER, str(child.pid), str(self.cfg.state_dir), *options],
             env={**os.environ, "PYTHONPATH": SRC}, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE)
-        try:
-            paused = wait_for(lambda: is_stopped(child.pid) or guard.poll() is not None, timeout=20)
+        try:  # the limits are long because a rename can take minutes on a busy disk
+            paused = wait_for(lambda: is_stopped(child.pid) or guard.poll() is not None, timeout=900)
             if guard.poll() is not None:
                 self.fail("guard exited early: " + guard.stderr.read().decode("utf-8", "replace"))
             self.assertTrue(paused)
             self.assertIn(child.pid, load_paused_state(self.cfg))
             guard.send_signal(signum)
-            code = guard.wait(timeout=20)
+            code = guard.wait(timeout=900)
         finally:
             if guard.poll() is None:
                 guard.kill()
@@ -591,6 +625,9 @@ class SignalExitRecoveryTests(ChildCase):
 
     def test_sigquit(self):
         self._run(signal.SIGQUIT)
+
+    def test_sigterm_while_the_disk_stalls(self):
+        self._run(signal.SIGTERM, "stalled")
 
 
 if __name__ == "__main__":

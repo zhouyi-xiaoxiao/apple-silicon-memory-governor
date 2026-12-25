@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "apple-silicon-memory-governor"
-version = "0.1.1"
+version = "0.2.0"
 description = "Zero-dependency pressure governor for Apple Silicon unified memory"
 requires-python = ">=3.9"
 [project.scripts]

@@ -1,15 +1,22 @@
 """Durable state, leases, history, and crash-safe publication."""
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .config import GovernorConfig
+
+#: How long a running guard waits for the disk: for the status of its last
+#: sample, then for a pause record.
+STATUS_PATIENCE_SEC = 1.0
+RECORD_PATIENCE_SEC = 15.0
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -97,13 +104,18 @@ def load_paused_state(cfg: GovernorConfig, recover_on_corrupt: bool = False) -> 
     """Load pause records and upgrade legacy PID-to-timestamp mappings.
 
     A corrupt file is moved aside (never deleted) so it can be inspected and
-    so the next write starts clean. ``recover_on_corrupt`` is accepted for
-    backwards compatibility and has no effect.
+    so the next write starts clean. A file that cannot be opened raises
+    ``OSError``: going on without it would strand the workers listed there.
+    ``recover_on_corrupt`` is accepted for backwards compatibility and has no
+    effect.
     """
     path = cfg.path("paused_state.json")
-    if not path.exists():
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    loaded = _read_json(path)
+    except ValueError:
+        loaded = None
     if not isinstance(loaded, dict):
         try:
             os.replace(path, path.with_name(f"{path.name}.corrupt-{int(time.time())}"))
@@ -149,8 +161,10 @@ def load_autotune(cfg: GovernorConfig) -> dict[str, Any]:
     loaded = _read_json(cfg.path("autotune.json"))
     if isinstance(loaded, dict):
         default.update(loaded)
+    # 54-65 GB around a 62 GB pause line on the 128 GB reference machine.
+    low, high = cfg.pause_swap_gb * 54.0 / 62.0, cfg.pause_swap_gb * 65.0 / 62.0
     default["pause_seg_pct"] = min(85.0, max(76.0, float(default["pause_seg_pct"])))
-    default["pause_swap_gb"] = min(65.0, max(54.0, float(default["pause_swap_gb"])))
+    default["pause_swap_gb"] = round(min(high, max(low, float(default["pause_swap_gb"]))), 2)
     return default
 
 
@@ -172,7 +186,9 @@ def append_history(cfg: GovernorConfig, telemetry: dict[str, Any], event: str = 
                "wired_gb": telemetry.get("wired_projected_gb"),
                "swap_gb": telemetry.get("swap_used_gb"),
                "seg_pct": telemetry.get("compressor_segment_pct"),
-               "stall_s": telemetry.get("loop_stall_sec")}
+               "stall_s": telemetry.get("loop_stall_sec"),
+               "swapins_per_sec": telemetry.get("swapins_per_sec"),
+               "vm_pressure_level": telemetry.get("vm_pressure_level")}
         if event:
             row["event"] = event
         with path.open("a", encoding="utf-8") as handle:
@@ -180,6 +196,75 @@ def append_history(cfg: GovernorConfig, telemetry: dict[str, Any], event: str = 
         return True
     except OSError:
         return False
+
+
+class _Writer:
+    """Does one write at a time in a thread, so that the guard can go on without it."""
+
+    def __init__(self) -> None:
+        self._thread: Optional[threading.Thread] = None
+
+    def ended(self, patience: float) -> bool:
+        """Give the write that was started last a moment to end."""
+        if self._thread is not None:
+            self._thread.join(patience)
+            if self._thread.is_alive():
+                return False
+            self._thread = None
+        return True
+
+    def start(self, write: Callable[[], Any]) -> bool:
+        """Start a write, but never while an older one could still end after it."""
+        if not self.ended(0.0):
+            return False
+        thread = threading.Thread(target=write, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no more threads to be had
+            return False
+        self._thread = thread
+        return True
+
+
+class GuardFiles:
+    """The files a running guard writes, without waiting for a stalled disk.
+
+    Renaming one small file took up to 343 s on an overloaded Mac. A guard
+    that waits for that neither resumes nor terminates anything.
+    """
+
+    def __init__(self, cfg: GovernorConfig) -> None:
+        self._cfg = cfg
+        self._status, self._records = _Writer(), _Writer()
+
+    def write_status(self, metrics: dict[str, Any], paused_pids: list[int]) -> bool:
+        """Start to write a sample, or drop it when the last one is still not on disk."""
+        sample = dict(metrics)
+
+        def write() -> None:
+            try:
+                self._cfg.ensure_state_dir()
+                publish_live_memory(sample, self._cfg, {"paused_pids": paused_pids})
+                append_history(self._cfg, sample)
+            except OSError:
+                pass  # these two are for people to read; the guard does not need them
+
+        return self._status.ended(STATUS_PATIENCE_SEC) and self._status.start(write)
+
+    def save_paused(self, paused: dict[int, dict[str, Any]]) -> bool:
+        """Like ``save_paused_state``, but also ``False`` if the disk takes too long.
+
+        The records may still get there later, though never after newer ones.
+        """
+        records, answer = copy.deepcopy(paused), []
+        if not self._records.start(lambda: answer.append(save_paused_state(self._cfg, records))):
+            return False
+        self._records.ended(RECORD_PATIENCE_SEC)
+        return answer == [True]
+
+    def close(self) -> None:
+        """Give the last sample a moment to reach the disk."""
+        self._status.ended(STATUS_PATIENCE_SEC)
 
 
 def read_active_leases(cfg: GovernorConfig) -> dict[str, Any]:
@@ -192,10 +277,10 @@ def read_active_leases(cfg: GovernorConfig) -> dict[str, Any]:
             continue
         try:
             pid = int(record["pid"])
+            need = float(record.get("need_gb", 0.0))
             os.kill(pid, 0)
         except (KeyError, TypeError, ValueError, OSError):
             continue
-        need = float(record.get("need_gb", 0.0))
         reserved += max(0.0, need)
         leases.append(record)
     return {"leases": leases, "reserved_inflight_gb": reserved}
