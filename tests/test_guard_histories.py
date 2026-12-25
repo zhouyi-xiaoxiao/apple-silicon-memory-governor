@@ -198,7 +198,7 @@ class RandomHistoryTests(unittest.TestCase):
 
     def live(self, world, seen):
         controller, paused = self.start_guard(world)
-        compressor, swap, pressed_since = 10.0, 0.0, None
+        compressor, swap, pressed_since, calm = 10.0, 0.0, None, 0
         for _ in range(STEPS):
             world.happen()
             world.tick += 1.5
@@ -211,7 +211,13 @@ class RandomHistoryTests(unittest.TestCase):
                       "compressor_segment_pct": compressor, "swap_used_gb": swap}
             if sample["telemetry_valid"]:
                 pressed = compressor >= self.cfg.pause_seg_pct or swap >= self.cfg.pause_swap_gb
-                pressed_since = None if not pressed else world.tick if pressed_since is None else pressed_since
+                calm = 0 if pressed else calm + 1
+                if calm >= 3:  # relief is three samples in a row, like everything else
+                    pressed_since = None
+                elif pressed and pressed_since is None:
+                    pressed_since = world.tick
+            else:
+                calm = 0
             decided_at = world.tick
             world.stalled = world.random.random() < world.disk_stalls
             if not world.stalled:
@@ -223,7 +229,7 @@ class RandomHistoryTests(unittest.TestCase):
             except GuardKilled:
                 seen["guard_killed"] += 1
                 controller, paused = self.start_guard(world)
-                pressed_since = None
+                pressed_since, calm = None, 0
                 continue
             self.assertNotIn("error", step)
             for key in ("paused_pid", "killed_pid", "resumed"):

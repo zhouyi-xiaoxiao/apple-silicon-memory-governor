@@ -144,6 +144,8 @@ A request larger than the limit, or telemetry that cannot be read three times in
 }
 ```
 
+`thresholds` has four more entries since this sample was taken: `swap_kill_delay_sec`, `max_pause_sec`, `pause_climb_seg_delta` and `pause_climb_swap_delta`.
+
 A local model server and a Python job held GPU memory at the time, both idle. The sample shows why `Pages wired down` alone misleads: the GPU driver had allocated far more than was wired, and macOS wires it again as soon as a model is used. `wired_projected_gb` is the estimate for that moment.
 
 | Same machine and day, GPU idle | Wired | GPU in use | GPU allocated | Projected |
@@ -165,7 +167,7 @@ Earlier versions of this file also listed readings during and right after infere
 | `RED_KILL` | compressor or swap past the kill line | after three samples, or at once if the compressor is past 94 %, terminate one worker; on smaller Macs swap alone does so only 20 s after the first pause |
 | `BLACKOUT` | telemetry could not be read | nothing new is paused; the time limit on pauses still applies |
 
-On a small Mac the pause and kill lines for swap are close together (12 and 13.55 GB with 16 GB of memory), and a job that grows by 1 GB/s is past both before a pause can work. So the guard pauses first and gives that 20 s (`swap_kill_delay_sec`). If swap is still past the kill line then and the kernel still reports `CRITICAL`, a worker is terminated. The compressor lines do not wait, and neither does swap while free disk space is below `min_disk_free_gb`: then a worker can be terminated a few seconds after the first pause, or before any.
+On a small Mac the pause and kill lines for swap are close together (12 and 13.55 GB with 16 GB of memory), and a job that grows by 1 GB/s is past both before a pause can work. So the guard pauses first and gives that 20 s (`swap_kill_delay_sec`). If swap is still past the kill line then and the kernel still reports `CRITICAL`, a worker is terminated. The compressor lines do not wait, and neither does swap while free disk space is below `min_disk_free_gb`: then a worker can be terminated a few seconds after the first pause, or before any. On a 16 GB Mac that is the case when swap in use plus free space is below about 24 GB.
 
 A swap-in storm is 3,500 or more pages per second read back from swap for five samples in a row while the kernel reports `WARN` or `CRITICAL`. It never kills. On Macs of about 83 GB and more it is only reported, so a 128 GB Mac behaves as it did with 0.1.1. The exception is a disk with little room (on a 128 GB Mac, swap in use plus free space below about 78 GB): then the lines are lower and the rules for smaller Macs apply at any size.
 

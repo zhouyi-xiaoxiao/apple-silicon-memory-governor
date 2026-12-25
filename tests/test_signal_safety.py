@@ -2,6 +2,7 @@
 
 Every signal in this file goes to processes the test started itself.
 """
+import copy
 import json
 import os
 import signal
@@ -128,6 +129,18 @@ class KillOrderTests(SafetyCase):
         self.assertEqual(self.would_kill([busy, stopped], {900001: dict(record, paused_at=late)}), 900001)
         self.assertEqual(self.would_kill([busy, stopped], {900001: dict(record, paused_at=recent)}), 900002)
         self.assertEqual(self.would_kill([stopped], {900001: dict(record, paused_at=recent)}), 900001)
+
+    def test_a_paused_worker_counts_with_the_size_it_had_when_it_was_paused(self):
+        """It shrinks during ``swap_kill_delay_sec``, and a smaller bystander must not take its place."""
+        hog = self.spawn()
+        paused = {}
+        signals.pause_worker(dict(self.row(hog.pid), rss_gb=6.0), self.cfg, paused)
+        self.assertEqual(load_paused_state(self.cfg)[hog.pid]["rss_gb"], 6.0)
+        paused[hog.pid]["paused_at"] = 1_000_000.0 - 20
+        shrunk = dict(self.row(hog.pid), rss_gb=0.1)
+        for bystander_gb, expected in ((3.0, hog.pid), (9.0, 900002)):
+            rows = [made_up_row(900002, 900002, bystander_gb), shrunk]
+            self.assertEqual(self.would_kill(rows, copy.deepcopy(paused)), expected)
 
     def test_a_stranger_does_not_inherit_the_place_of_a_dead_worker(self):
         """The worker is gone and its number was given to another process."""

@@ -172,9 +172,18 @@ class ReferenceMachineTests(unittest.TestCase):
                             self.assertEqual(evaluate_zone(metrics, cfg), frozen.zone(metrics), metrics)
 
     def test_random_walks_give_identical_decisions(self):
-        cfg = config(128)
-        seen = {"pause": 0, "kill": 0, "resume": 0, "evict_requested": 0}
-        for seed in range(25):
+        self.compare_random_walks(128, ("zone", "pause", "kill", "resume", "evict_requested"), 25)
+
+    def test_other_large_macs_pause_resume_and_kill_at_the_same_points(self):
+        """Only the advisory lines for wired memory scale there."""
+        for ram in (83, 96, 112, 127, 192, 512):
+            with self.subTest(ram=ram):
+                self.compare_random_walks(ram, ("pause", "kill", "resume"), 25)
+
+    def compare_random_walks(self, ram, keys, seeds):
+        cfg = config(ram)
+        seen = dict.fromkeys(set(keys) - {"zone"}, 0)
+        for seed in range(seeds):
             rng = random.Random(seed)
             old, new, now, paused = frozen.Controller(), GuardController(), 1000.0, 0
             seg, swap, wired = rng.uniform(60, 90), rng.uniform(40, 70), rng.uniform(60, 110)
@@ -188,7 +197,7 @@ class ReferenceMachineTests(unittest.TestCase):
                                  valid=rng.random() > 0.02)
                 expected = old.step(metrics, now, paused)
                 actual = new.step(metrics, cfg, now=now, paused_count=paused)
-                self.assertEqual({key: actual[key] for key in expected}, expected)
+                self.assertEqual({key: actual[key] for key in keys}, {key: expected[key] for key in keys})
                 for key in seen:
                     seen[key] += bool(expected[key])
                 if expected["kill"]:
@@ -204,6 +213,11 @@ class ReferenceMachineTests(unittest.TestCase):
                     new.note_resume(now)
                     paused -= 1
         self.assertTrue(all(count > 20 for count in seen.values()), seen)
+
+
+    def test_a_second_pause_needs_the_same_climb_as_before(self):
+        for ram in (83, 96, 112, 128, 512):
+            self.assertEqual(config(ram).pause_climb_swap_delta, 1.5)
 
 
 class OverrideTests(unittest.TestCase):
@@ -252,6 +266,11 @@ class OverrideTests(unittest.TestCase):
         self.assertEqual(self.load(file={"pause_swap_gb": 11.0}).pause_swap_gb, 11.0)
         self.assertEqual(self.load({"ASMG_PAUSE_SWAP_GB": "11.5"}, {"pause_swap_gb": 11.0}).pause_swap_gb, 11.5)
         self.assertEqual(self.load({"ASMG_PAUSE_SWAP_GB": "11.5"}, pause_swap_gb=11.9).pause_swap_gb, 11.9)
+
+    def test_status_lists_every_line_and_limit_that_decides_about_a_signal(self):
+        listed = self.load({"ASMG_MAX_PAUSE_SEC": "60", "ASMG_SWAP_KILL_DELAY_SEC": "7"}).thresholds()
+        self.assertEqual((listed["max_pause_sec"], listed["swap_kill_delay_sec"]), (60.0, 7.0))
+        self.assertIn("pause_climb_swap_delta", listed)
 
     def test_other_lines_follow_an_overridden_one(self):
         low = self.load({"ASMG_PAUSE_SWAP_GB": "5"})

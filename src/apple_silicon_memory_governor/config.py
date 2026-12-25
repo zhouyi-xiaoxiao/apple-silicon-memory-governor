@@ -88,8 +88,8 @@ def derive_defaults(physical_gb: float,
         "evict_wired_gb": round(ram * REFERENCE_EVICT_WIRED_GB / REFERENCE_RAM_GB, 2),
         "min_disk_free_gb": round(min(REFERENCE_MIN_DISK_FREE_GB, max(10.0, kill / 2)), 2),
         "min_worker_rss_gb": round(min(REFERENCE_MIN_WORKER_RSS_GB, max(1.5, ram / 8)), 2),
-        "pause_climb_swap_delta": round(min(REFERENCE_CLIMB_SWAP_GB, max(
-            0.25, ram * REFERENCE_CLIMB_SWAP_GB / REFERENCE_RAM_GB)), 2),
+        "pause_climb_swap_delta": REFERENCE_CLIMB_SWAP_GB if reference_rules else round(min(
+            REFERENCE_CLIMB_SWAP_GB, max(0.25, ram * REFERENCE_CLIMB_SWAP_GB / REFERENCE_RAM_GB)), 2),
         "swap_needs_pressure": not reference_rules,
         "storm_pauses": not reference_rules,
         "swap_kill_delay_sec": 0.0 if reference_rules else SMALL_MAC_SWAP_KILL_DELAY_SEC,
@@ -223,7 +223,8 @@ class GovernorConfig:
                  "resume_seg_pct", "pause_seg_pct", "kill_seg_pct",
                  "wired_warn_gb", "evict_wired_gb", "min_disk_free_gb",
                  "min_worker_rss_gb", "thrash_swapins_per_sec", "storm_samples",
-                 "swap_needs_pressure", "storm_pauses")
+                 "swap_needs_pressure", "storm_pauses", "swap_kill_delay_sec", "max_pause_sec",
+                 "pause_climb_seg_delta", "pause_climb_swap_delta")
         return {name: getattr(self, name) for name in names}
 
     def path(self, name: str) -> Path:

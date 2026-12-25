@@ -67,9 +67,10 @@ def ramp(ram, peak_of_kill_line=1.15):
 
 class RecordedTests(unittest.TestCase):
     def test_a_normally_used_128_gb_mac_is_left_alone(self):
-        for name in ("m5max-128gb-swap-climb.jsonl", "m5max-128gb-swapin-burst.jsonl"):
+        for name in ("m5max-128gb-swap-climb.jsonl", "m5max-128gb-swapin-burst.jsonl",
+                     "m5max-128gb-fast-swap-climb.jsonl"):
             samples = recorded(name)
-            self.assertGreater(len(samples), 30)
+            self.assertGreater(len(samples), 10)
             self.assertEqual(replay(samples, config(128)), ([], 0))
 
     def test_a_normally_used_16_gb_mac_is_left_alone(self):
@@ -151,12 +152,19 @@ def closed_loop(cfg, gb_per_sec, phase=0.0, pause_helps=True, critical_after=15.
 class FastClimbTests(unittest.TestCase):
     """The pause and kill lines of a small Mac are less than 2 GB apart.
 
-    Swap on the recorded 128 GB Mac grew by up to 18 GB in 11 s, so both lines
+    Swap on the recorded 128 GB Mac grew by up to 19 GB in 11 s, so both lines
     can be crossed before a pause has had any effect, or within one sample.
     """
 
     RATES = (0.3, 0.5, 1.0, 1.6)  # GB per second
     PHASES = tuple(i / 10 for i in range(10))
+
+    def test_the_fastest_rate_was_recorded_on_a_real_mac(self):
+        rows = recorded("m5max-128gb-fast-swap-climb.jsonl")
+        fastest = max((b["swap_used_gb"] - a["swap_used_gb"]) / (b["t"] - a["t"])
+                      for a in rows for b in rows if 10 <= b["t"] - a["t"] <= 12)
+        self.assertGreater(fastest, max(self.RATES))
+        self.assertLess(fastest, 1.8)
 
     def test_a_pause_that_helps_is_not_followed_by_a_kill(self):
         for ram in SIZES:
@@ -246,6 +254,13 @@ class KillDelayTests(unittest.TestCase):
         self.assertIsNone(self.first_kill(100, [self.RED] * 15))
         self.assertIsNone(self.first_kill(115, [{"telemetry_valid": False}] * 5))
         self.assertEqual(self.first_kill(120, [self.RED] * 60), 122)
+
+    def test_a_moment_of_relief_does_not_start_it_over(self):
+        """Or a kernel level that flickers would put the kill off for ever."""
+        for relief in (dict(self.RED, vm_pressure_level=1), dict(self.RED, swap_used_gb=11.9)):
+            self.setUp()
+            samples = ([self.RED] * 6 + [relief] * 2) * 20
+            self.assertEqual(self.first_kill(100, samples), 122 + 4)  # the third red sample in a row after 122
 
     def test_it_starts_over_after_relief_and_after_a_resume(self):
         self.assertEqual(self.first_kill(100, [self.RED] * 60), 122)

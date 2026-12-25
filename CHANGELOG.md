@@ -6,7 +6,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 
 ### Upgrading from 0.1.1
 
-- **128 GB Macs:** the guard decides to pause, resume and kill at the same points as before. A test replays samples through a frozen copy of the 0.1.1 rules to hold this. The exception is a disk with little room: when swap in use plus free space is below about 78 GB, the lines are lower and the rules for smaller Macs apply. Which process is picked has changed in the cases listed under Fixed.
+- **128 GB Macs:** the guard decides to pause, resume and kill at the same points as before. So do other Macs from 83 GB up. Tests replay samples through a frozen copy of the 0.1.1 rules to hold this. The exception is a disk with little room: when swap in use plus free space is below about 78 GB, the lines are lower and the rules for smaller Macs apply. Which process is picked has changed in the cases listed under Fixed.
 - **Smaller Macs:** the guard now acts. In 0.1.1 it waited for 62 GB of swap, which these machines do not reach. Run it without `--apply` first and look at what it would do.
 - **`governed-run` can refuse.** It exits with 75 and does not start the command if there is no room within 30 minutes. 0.1.1 always started it in the end. `--on-timeout run` restores that.
 - **`asmg admit`** answers no for jobs that do not fit, whenever a pause line is reached, and while the kernel reports `CRITICAL`; 0.1.1 answered no only in the kill zone. Its output is now the decision (`admitted`, `reason`, `projected_gb`, ...) instead of the whole telemetry sample; use `asmg status --json` for that.
@@ -49,6 +49,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 - Login shells, which `ps` shows as `-zsh` or `-bash`, were not recognised as shells. A command in `$(...)` runs in the process group of its shell, so the shell of a terminal window could be stopped or killed together with that command. `dash`, `ksh`, `csh`, `tcsh` and `fish` are now protected by name as well.
 - A process whose arguments `ps` did not return in time counted as unprotected.
 - When a kill zone lasted longer than `max_pause_sec`, the paused worker was meant to be terminated first. But it was passed over once its resident size had shrunk below the minimum, as happens when a stopped process is compressed or swapped out, and a running process was terminated instead. If the worker was gone and its PID had been reused, the new process took its place in line.
+- A paused worker is ranked by the size it had when it was paused. Its resident size shrinks while it is stopped, so a smaller process that had nothing to do with it could be terminated in its place.
 - When a governed job was a shell script, the large processes it started were not preferred over unrelated ones.
 - Ctrl-C printed a traceback. `asmg` and a waiting `governed-run` now exit with 130.
 - Swap figures could be misread in locales with a decimal comma.

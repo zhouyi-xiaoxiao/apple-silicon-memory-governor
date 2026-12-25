@@ -86,6 +86,7 @@ class GuardController:
     post_resume_grace_until: float = float("-inf")
     last_pause_seg: float = 0.0
     last_pause_swap: float = 0.0
+    calm_streak: int = 0
     swap_kill_wait_from: float | None = None  # None: no pause is due
     paused_since_wait_began: bool = False
     last_seg: float = 0.0
@@ -105,7 +106,7 @@ class GuardController:
             self.paused_count = max(0, int(paused_count))
         if not metrics.get("telemetry_valid", False):
             self.orange_streak = self.red_streak = self.seg_red_streak = 0
-            self.storm_streak = self.resume_streak = 0
+            self.storm_streak = self.resume_streak = self.calm_streak = 0
             return {"zone": "BLACKOUT", "pause": False, "kill": False, "resume": False,
                     "evict_requested": False, "swap_storm": False}
         zone = evaluate_zone(metrics, cfg)
@@ -115,7 +116,8 @@ class GuardController:
         self.orange_streak = self.orange_streak + 1 if zone in {"ORANGE_PAUSE", "RED_KILL"} else 0
         self.red_streak = self.red_streak + 1 if zone == "RED_KILL" else 0
         self.seg_red_streak = self.seg_red_streak + 1 if seg >= cfg.kill_seg_pct else 0
-        if self.orange_streak == 0:
+        self.calm_streak = self.calm_streak + 1 if self.orange_streak == 0 else 0
+        if self.calm_streak >= 3:
             self._restart_swap_kill_wait()
         elif self.orange_streak >= 3 and self.swap_kill_wait_from is None:
             self.swap_kill_wait_from = current

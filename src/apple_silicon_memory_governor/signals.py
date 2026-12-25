@@ -205,6 +205,14 @@ def _lease_owner(lease: dict[str, Any], rows: dict[int, dict[str, Any]]) -> Opti
     return row if row is not None and started and row["start_time"] == started else None
 
 
+def _number(value: Any) -> float:
+    """A number from a pause record, or 0 if there is none."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _used_gb(row: dict[str, Any]) -> float:
     footprint = process_footprint_gb(row["pid"])
     return row["rss_gb"] if footprint is None else footprint
@@ -243,8 +251,9 @@ def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
 
     A job started through a shell script has a protected shell at its head, so
     the large processes in its group come right after the leaseholders. A
-    worker recorded in ``paused`` remains one however small it has become: what
-    a stopped process holds is soon compressed or swapped out.
+    worker recorded in ``paused`` remains one however small it has become, and
+    ranks by the size it had when it was paused if that was larger: what a
+    stopped process holds is soon compressed or swapped out.
     """
     skip = {int(pid) for pid in exclude} | {1, os.getpid(), os.getppid()}
     paused = paused or {}
@@ -271,10 +280,11 @@ def find_batch_workers(cfg: GovernorConfig, exclude: Iterable[int] = (),
             continue
         if is_protected(pid, cfg):
             continue
-        candidates.append({**row, "leased": row["pgid"] in lease_groups,
+        size = max(row["rss_gb"], _number(record.get("rss_gb")) if record is not None else 0.0)
+        candidates.append({**row, "rank_gb": size, "leased": row["pgid"] in lease_groups,
                            "preferred_kill": record is not None and bool(record.get("preferred_kill"))})
     candidates.sort(key=lambda row: (row["pid"] not in lease_pids, not row["leased"],
-                                     -row["rss_gb"], row["pid"]))
+                                     -row["rank_gb"], row["pid"]))
     return candidates
 
 
@@ -296,7 +306,8 @@ def pause_worker(worker: dict[str, Any], cfg: GovernorConfig,
         return None
     group = is_safe_group(pid, pgid, cfg)
     record = {"pid": pid, "pgid": pgid, "start_time": start_time,
-              "paused_at": time.time(), "reason": reason, "group_stopped": group}
+              "paused_at": time.time(), "reason": reason, "group_stopped": group,
+              "rss_gb": round(_number(worker.get("rss_gb")), 3)}
     if not save({**state, pid: record}):
         return None
     if verified_lstart(pid, start_time) is not True:  # the write can take seconds
@@ -462,10 +473,7 @@ def install_fail_open_handlers(cleanup: Callable[[], Any]) -> None:
 
 
 def _paused_at(record: dict[str, Any]) -> float:
-    try:
-        return float(record.get("paused_at", 0.0))
-    except (TypeError, ValueError):
-        return 0.0
+    return _number(record.get("paused_at"))
 
 
 def _guard_actions(cfg: GovernorConfig, metrics: dict[str, Any], controller: Any,
