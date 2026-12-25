@@ -145,7 +145,7 @@ class KillOrderTests(SafetyCase):
         child = self.spawn("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                            "print('ready', flush=True); time.sleep(300)", stdout=subprocess.PIPE)
         self.assertEqual(child.stdout.readline(), b"ready\n")
-        row, controller = self.row(child.pid), GuardController(red_streak=2)
+        row, controller = self.row(child.pid), GuardController(red_streak=2, seg_red_streak=2)
         sample = {"telemetry_valid": True, "compressor_segment_pct": 91.0, "swap_used_gb": 0.0}
         with patch(MOD + ".signals.find_batch_workers", return_value=[row]), \
                 patch(MOD + ".signals.verified_lstart", side_effect=[True, None]), \

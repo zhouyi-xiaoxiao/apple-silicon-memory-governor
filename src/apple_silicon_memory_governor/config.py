@@ -27,6 +27,9 @@ REFERENCE_CLIMB_SWAP_GB = 1.5
 
 #: Below the reference size the pause line is this share of physical memory.
 SMALL_MAC_PAUSE_RATIO = 0.75
+#: Below the reference size the pause and kill lines are so close that a fast
+#: climb crosses both before a pause can work, so a kill on swap waits this long.
+SMALL_MAC_SWAP_KILL_DELAY_SEC = 20.0
 #: Share of the swap space that can still be created that the lines may use.
 USABLE_SWAP_SHARE = 0.9
 #: A nearly full disk never lowers the lines below this share of their default.
@@ -89,6 +92,7 @@ def derive_defaults(physical_gb: float,
             0.25, ram * REFERENCE_CLIMB_SWAP_GB / REFERENCE_RAM_GB)), 2),
         "swap_needs_pressure": not reference_rules,
         "storm_pauses": not reference_rules,
+        "swap_kill_delay_sec": 0.0 if reference_rules else SMALL_MAC_SWAP_KILL_DELAY_SEC,
     }
 
 
@@ -120,6 +124,8 @@ class GovernorConfig:
     resume_cooldown_sec: float = 5.0
     pause_cooldown_sec: float = 10.0
     term_grace_sec: float = 3.0
+    #: Time a pause gets to work before the swap kill line counts.
+    swap_kill_delay_sec: Optional[float] = None
     min_worker_rss_gb: Optional[float] = None
     pause_climb_seg_delta: float = 1.2
     pause_climb_swap_delta: Optional[float] = None

@@ -20,6 +20,8 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 
 - Default lines derived from physical memory and available swap space, with a table and reasons in `docs/THRESHOLDS.md`. Every threshold can be set in a JSON file or with an `ASMG_*` variable.
 - On Macs below about 83 GB, swap lines act only while the kernel reports memory pressure.
+- On Macs below about 83 GB, a kill for swap waits 20 s after the first pause (`swap_kill_delay_sec`). The two lines are so close there that a fast climb crosses both before a pause can work. The wait does not apply to the compressor lines or when free disk space is below `min_disk_free_gb`.
+- The README lists every process name and path that is protected from the start.
 - Swap-in storm detection: many pages per second read back from swap, for several samples, under kernel pressure. It can pause a worker on smaller Macs. On larger ones it is only reported, unless the disk has little room.
 - `--wait-sec`, `--on-timeout`, `--config`, and `--state-dir` on every command. `asmg status --json` lists the thresholds in force.
 - `asmg selftest` checks every probe and pauses and resumes a process it starts itself.

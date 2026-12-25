@@ -70,9 +70,11 @@ class DerivedDefaultTests(unittest.TestCase):
         for ram in (8, 16, 24, 36, 64):
             self.assertTrue(config(ram).swap_needs_pressure)
             self.assertTrue(config(ram).storm_pauses)
+            self.assertEqual(config(ram).swap_kill_delay_sec, 20.0)
         for ram in (96, 128, 192):
             self.assertFalse(config(ram).swap_needs_pressure)
             self.assertFalse(config(ram).storm_pauses)
+            self.assertEqual(config(ram).swap_kill_delay_sec, 0.0)
 
     def test_a_nearly_full_disk_lowers_the_lines(self):
         roomy = config(16, available_swap_gb=200.0)
@@ -288,6 +290,16 @@ class OverrideTests(unittest.TestCase):
         self.assertIn("ssh", cfg.protected_basenames)
         self.assertIn("keep-me", cfg.protected_arg_substrings)
         self.assertIn("/system/", cfg.protected_arg_substrings)
+
+
+class ProtectionListTests(unittest.TestCase):
+    def test_the_readme_names_everything_that_is_protected_from_the_start(self):
+        """A user must be able to tell why the guard passes over a process."""
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8").lower()
+        safety = readme.split("## safety model")[1].split("\n## ")[0]
+        cfg = config(16)
+        for name in sorted(cfg.protected_basenames) + list(cfg.protected_arg_substrings):
+            self.assertIn(f"`{name.lower()}`", safety)
 
 
 if __name__ == "__main__":

@@ -198,15 +198,21 @@ class RandomHistoryTests(unittest.TestCase):
 
     def live(self, world, seen):
         controller, paused = self.start_guard(world)
-        compressor = 10.0
+        compressor, swap, pressed_since = 10.0, 0.0, None
         for _ in range(STEPS):
             world.happen()
             world.tick += 1.5
             world.now += world.random.choice([1.5] * 20 + [400.0, -3600.0])
             if world.random.random() < 0.5:  # else it stays as it is
                 compressor = world.random.choice([10.0] * 7 + [85.0] * 7 + [91.0] * 5 + [95.0])
+            if world.random.random() < 0.1:
+                swap = world.random.choice([0.0, 0.0, 12.5, 14.0])  # 14 is past the kill line
             sample = {"telemetry_valid": world.random.random() > 0.05, "vm_pressure_level": 4,
-                      "compressor_segment_pct": compressor, "swap_used_gb": 0.0}
+                      "compressor_segment_pct": compressor, "swap_used_gb": swap}
+            if sample["telemetry_valid"]:
+                pressed = compressor >= self.cfg.pause_seg_pct or swap >= self.cfg.pause_swap_gb
+                pressed_since = None if not pressed else world.tick if pressed_since is None else pressed_since
+            decided_at = world.tick
             world.stalled = world.random.random() < world.disk_stalls
             if not world.stalled:
                 world.late_write_arrives()
@@ -217,11 +223,16 @@ class RandomHistoryTests(unittest.TestCase):
             except GuardKilled:
                 seen["guard_killed"] += 1
                 controller, paused = self.start_guard(world)
+                pressed_since = None
                 continue
             self.assertNotIn("error", step)
             for key in ("paused_pid", "killed_pid", "resumed"):
                 seen[key] += bool(step.get(key))
-            if compressor < 90.0:
+            if step.get("killed_pid") and compressor < self.cfg.kill_seg_pct:
+                seen["killed_for_swap"] += 1
+                self.assertGreaterEqual(decided_at - pressed_since, self.cfg.swap_kill_delay_sec,
+                                        "a pause had no time to work")
+            if compressor < self.cfg.kill_seg_pct and swap < self.cfg.kill_swap_gb:
                 late = [r for r in paused.values() if not 0 <= world.now - r["paused_at"] < self.cfg.max_pause_sec]
                 self.assertEqual(late, [], "stopped for longer than max_pause_sec")
             if not (world.stalled or world.disk_full):
@@ -234,7 +245,8 @@ class RandomHistoryTests(unittest.TestCase):
         self.start_guard(world)
 
     def test_nothing_stays_stopped_and_nothing_protected_is_hit(self):
-        seen = {"paused_pid": 0, "killed_pid": 0, "resumed": 0, "guard_killed": 0, "stalled": 0}
+        seen = {"paused_pid": 0, "killed_pid": 0, "resumed": 0, "guard_killed": 0, "stalled": 0,
+                "killed_for_swap": 0}
         for seed in range(HISTORIES):
             world = World(seed)
             with self.subTest(seed=seed), patch.object(signals.subprocess, "run", world.ps), \

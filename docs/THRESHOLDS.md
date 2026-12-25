@@ -23,6 +23,10 @@ GB in this project means GiB (1024³ bytes).
 
 **Below the 62 GB cap, swap lines need the kernel to agree.** Swap in use says how much was moved out at some point, not that memory is short now. So on Macs under about 83 GB, crossing the pause line pauses only at kernel level `WARN` or higher, and crossing the kill line kills only at `CRITICAL` (`kern.memorystatus_vm_pressure_level`). Otherwise the zone is `YELLOW` and nothing is signalled. For the same reason a paused worker is also resumed once the kernel is back to `NORMAL`, even if swap has not drained. Set `swap_needs_pressure` to `false` to get the plain 0.1.1 comparison.
 
+**Below the cap, a kill for swap waits 20 s after the first pause** (`swap_kill_delay_sec`; 0 on larger Macs, as in 0.1.1). The kill line is 1.13 × the pause line. That leaves 8 GB between them at 128 GB of memory, but 1.55 GB at 16 GB and 0.77 GB at 8 GB. The guard takes a sample every 1.5 s and needs three. The fastest climb in the recordings of the 128 GB Mac was 18 GB of swap in 11 s, about 1.6 GB/s. At 0.5 GB/s swap on a 16 GB Mac is usually past both lines by the time the guard pauses, and at 1 GB/s an 8 GB Mac can cross both within one sample. Moving the lines apart instead would mean pausing at everyday swap use, or killing later on a Mac that climbs slowly. So the time is fixed, not the distance. The kernel level says how much memory is available now, so it can fall soon after the growth stops, while used swap stays high. 20 s is the same as `kill_cooldown_sec`, the time the guard already gives a kill to work; how long a small Mac really needs has not been measured. The time runs from the first pause, or from when a pause was due if nothing could be paused. Further pauses do not extend it. It starts over when swap falls below the pause line, the kernel is back to `NORMAL`, or a worker is resumed.
+
+There is no such wait for the compressor lines, which are the backstop during it, or while free disk space is below `min_disk_free_gb`. At the fastest recorded rate the smallest such line, 10 GB, lasts about 6 s, and a full disk hurts every program.
+
 **Compressor lines stay at 74 / 82 / 90 % for every size.** They are a share of the kernel's own limit, and the kernel already sizes that limit per machine: `vm.compressor.segment.limit` was 838,860 on the 16 GB Mac and 2,516,582 on the 128 GB one.
 
 **Admission limit = 1.48 × memory** (128 GB → 190 GB, as before). This one *is* scaled in proportion, because its failure mode is mild: a job that is refused can be retried, a process that is stopped wrongly cannot be un-interrupted.
@@ -31,13 +35,13 @@ GB in this project means GiB (1024³ bytes).
 
 **Smallest worker = memory / 8, between 1.5 and 4 GB.** Pausing something smaller frees too little to matter and widens the set of processes that can be hit.
 
-**Disk.** Swap files need free space. The guard counts on 90 % of swap in use plus free space on the swap volume. If that cannot hold the kill line, the lines drop to what it can hold, but never below a quarter of their default, and the rules for smaller Macs apply at any size: swap lines need kernel pressure, and a swap-in storm can pause a worker. On a 128 GB Mac that happens when less than about 78 GB is available. This is read once, when the command starts.
+**Disk.** Swap files need free space. The guard counts on 90 % of swap in use plus free space on the swap volume. If that cannot hold the kill line, the lines drop to what it can hold, but never below a quarter of their default, and the rules for smaller Macs apply at any size: swap lines need kernel pressure, a swap-in storm can pause a worker, and a kill for swap waits unless free space is below `min_disk_free_gb`. On a 128 GB Mac that happens when less than about 78 GB is available. This is read once, when the command starts.
 
 **128 GB (in fact 83 GB and up) follows the 0.1.1 rules.** `tests/test_thresholds.py` replays a grid of samples and random walks through a frozen copy of the 0.1.1 rules and requires identical decisions. A storm is reported there (`swap_storm`) but does not pause anything.
 
 ## What has not been measured
 
-Only the 16 GB and 128 GB Macs above were read, and neither was out of memory at the time. The 8, 24, 36 and 64 GB columns follow from the rules, not from measurements. The per-size ramps in `tests/test_replay.py` are constructed from the shape of a recorded climb. If you run `asmg guard` in its default dry-run mode on another size, `telemetry-history.jsonl` from the state directory is useful evidence in an issue.
+Only the 16 GB and 128 GB Macs above were read, and neither was out of memory at the time. The 8, 24, 36 and 64 GB columns follow from the rules, not from measurements. The per-size ramps in `tests/test_replay.py` are constructed from the shape of a recorded climb, and the fast climbs there are simulated: swap grows at 0.3 to 1.6 GB/s until the guard pauses the process behind it, and the kernel stays at `CRITICAL` for 15 s after that. If you run `asmg guard` in its default dry-run mode on another size, `telemetry-history.jsonl` from the state directory is useful evidence in an issue.
 
 ## Changing a value
 
@@ -54,6 +58,7 @@ Every threshold and time limit listed below can be set in a JSON file (`~/.confi
 | `wired_warn_gb`, `evict_wired_gb`, `min_disk_free_gb` | advisory lines |
 | `min_worker_rss_gb` | smallest process considered |
 | `max_pause_sec`, `pause_cooldown_sec`, `resume_cooldown_sec`, `kill_cooldown_sec`, `term_grace_sec` | timing |
+| `swap_kill_delay_sec` | how long a pause gets to work before a kill for swap; 0 turns the wait off |
 | `pause_climb_seg_delta`, `pause_climb_swap_delta` | how much worse it must get before a second worker is paused |
 
 Two numbers are fixed: the guard waits for three samples in a row before it acts, unless the table says otherwise, and after a resume it pauses nobody for five seconds.

@@ -112,6 +112,152 @@ class ConstructedRampTests(unittest.TestCase):
             self.assertEqual(replay([dict(row, vm_pressure_level=1) for row in samples], cfg), ([], 0))
 
 
+def closed_loop(cfg, gb_per_sec, phase=0.0, pause_helps=True, critical_after=15.0, interval=1.5, seconds=120.0,
+                **fixed):
+    """Swap that grows until the guard pauses the process behind it.
+
+    ``phase`` (0 to 1) shifts the sampling against the climb. The kernel stays
+    at CRITICAL for ``critical_after`` seconds after the pause that helped.
+    Returns ``(seconds, action)`` pairs, counted from the first sample above
+    the pause line, up to the first kill.
+    """
+    controller, paused, actions = GuardController(), 0, []
+    step_gb = gb_per_sec * interval
+    swap, crossed_at, helped_at = cfg.pause_swap_gb - step_gb * (1.0 + phase), None, None
+    for index in range(int(seconds / interval)):
+        now = 1000.0 + index * interval
+        if crossed_at is None and swap >= cfg.pause_swap_gb:
+            crossed_at = now
+        level = 1 if crossed_at is None else 4
+        if helped_at is not None and now - helped_at > critical_after:
+            level = 2
+        metrics = {"telemetry_valid": True, "compressor_segment_pct": 30.0, "swap_used_gb": swap,
+                   "wired_projected_gb": 0.0, "disk_free_gb": 500.0, "vm_pressure_level": level, **fixed}
+        step = controller.step(metrics, cfg, now=now, paused_count=paused)
+        if step["kill"]:
+            actions.append((now - crossed_at, "kill"))
+            break
+        if step["pause"]:
+            controller.note_pause(now)
+            paused += 1
+            actions.append((now - crossed_at, "pause"))
+            if pause_helps:
+                helped_at = helped_at or now
+        if helped_at is None:
+            swap += step_gb
+    return actions
+
+
+class FastClimbTests(unittest.TestCase):
+    """The pause and kill lines of a small Mac are less than 2 GB apart.
+
+    Swap on the recorded 128 GB Mac grew by up to 18 GB in 11 s, so both lines
+    can be crossed before a pause has had any effect, or within one sample.
+    """
+
+    RATES = (0.3, 0.5, 1.0, 1.6)  # GB per second
+    PHASES = tuple(i / 10 for i in range(10))
+
+    def test_a_pause_that_helps_is_not_followed_by_a_kill(self):
+        for ram in SIZES:
+            for rate in self.RATES:
+                for phase in self.PHASES:
+                    with self.subTest(ram=ram, rate=rate, phase=phase):
+                        kinds = [kind for _, kind in closed_loop(config(ram), rate, phase)]
+                        self.assertEqual(kinds, ["pause"])
+
+    def test_a_pause_that_does_not_help_is_followed_by_a_kill_20_seconds_later(self):
+        for ram in SIZES[:-1]:
+            for rate in self.RATES:
+                with self.subTest(ram=ram, rate=rate):
+                    actions = closed_loop(config(ram), rate, pause_helps=False)
+                    first_pause = actions[0][0]
+                    self.assertEqual((actions[0][1], actions[-1][1]), ("pause", "kill"))
+                    self.assertGreaterEqual(actions[-1][0] - first_pause, 20.0)
+                    if rate >= 0.5:  # else the kill line itself is reached later than that
+                        self.assertLess(actions[-1][0] - first_pause, 24.0)
+
+    def test_the_kill_does_come_if_the_kernel_stays_at_critical(self):
+        actions = closed_loop(config(8), 1.0, critical_after=1e9)
+        self.assertEqual([kind for _, kind in actions], ["pause", "kill"])
+        self.assertGreaterEqual(actions[1][0] - actions[0][0], 20.0)
+
+    def test_the_compressor_lines_do_not_wait(self):
+        cfg = config(8)
+        over_the_kill_line = {"telemetry_valid": True, "swap_used_gb": 9.0, "vm_pressure_level": 4,
+                              "disk_free_gb": 500.0}
+        for seg, samples_needed in ((95.0, 1), (91.0, 3)):
+            controller, kills = GuardController(), []
+            for index, pct in enumerate([30.0] * 5 + [seg] * samples_needed):
+                step = controller.step(dict(over_the_kill_line, compressor_segment_pct=pct), cfg,
+                                       now=1000.0 + 1.5 * index, paused_count=1)
+                kills.append(step["kill"])
+            self.assertEqual(kills, [False] * (len(kills) - 1) + [True])
+
+    def test_there_is_no_wait_once_the_disk_is_nearly_full(self):
+        cfg = config(8)
+        actions = closed_loop(cfg, 1.0, disk_free_gb=cfg.min_disk_free_gb - 0.1)
+        self.assertEqual(actions[-1][1], "kill")
+        self.assertLess(actions[-1][0], 6.0)
+
+    def test_the_wait_is_configurable(self):
+        for delay in (0.0, 60.0):
+            actions = closed_loop(config(8, swap_kill_delay_sec=delay), 1.0, pause_helps=False)
+            self.assertEqual(actions[-1][1], "kill")
+            self.assertGreaterEqual(actions[-1][0], delay)
+            self.assertLess(actions[-1][0], delay + 6.0)
+
+
+class KillDelayTests(unittest.TestCase):
+    """When the wait before a kill on the swap line starts, and when it starts over."""
+
+    RED = {"telemetry_valid": True, "compressor_segment_pct": 30.0, "swap_used_gb": 14.0,
+           "disk_free_gb": 500.0, "vm_pressure_level": 4}
+    CALM = dict(RED, swap_used_gb=6.0, vm_pressure_level=1)
+
+    def setUp(self):
+        self.cfg, self.guard = config(16), GuardController()
+
+    def first_kill(self, start, samples, paused_count=1):
+        for index, metrics in enumerate(samples):
+            if self.guard.step(metrics, self.cfg, now=start + index, paused_count=paused_count)["kill"]:
+                return start + index
+        return None
+
+    def test_it_runs_even_when_nothing_can_be_paused(self):
+        self.assertEqual(self.first_kill(100, [self.RED] * 60, paused_count=0), 122)
+
+    def test_it_counts_from_when_the_pause_took_effect(self):
+        """Writing the pause record can take 15 s on a slow disk."""
+        self.assertIsNone(self.first_kill(100, [self.RED] * 3, paused_count=0))
+        self.guard.note_pause(117)
+        self.assertEqual(self.first_kill(118, [self.RED] * 60), 137)
+
+    def test_further_pauses_and_a_dry_run_do_not_put_it_off_for_ever(self):
+        for index in range(60):  # a dry run pauses nobody, so it says "pause" every time
+            step = self.guard.step(self.RED, self.cfg, now=100 + index, paused_count=0)
+            if step["kill"]:
+                break
+            if step["pause"]:
+                self.guard.note_pause(100 + index)
+        self.assertEqual(index, 22)
+
+    def test_a_telemetry_blackout_does_not_start_it_over(self):
+        self.assertIsNone(self.first_kill(100, [self.RED] * 15))
+        self.assertIsNone(self.first_kill(115, [{"telemetry_valid": False}] * 5))
+        self.assertEqual(self.first_kill(120, [self.RED] * 60), 122)
+
+    def test_it_starts_over_after_relief_and_after_a_resume(self):
+        self.assertEqual(self.first_kill(100, [self.RED] * 60), 122)
+        self.guard.note_kill(122)
+        self.assertIsNone(self.first_kill(123, [self.CALM] * 30))
+        self.assertEqual(self.first_kill(200, [self.RED] * 60), 222)
+        self.setUp()
+        self.assertIsNone(self.first_kill(100, [self.RED] * 20))
+        self.guard.note_resume(120)  # its time limit ran out
+        self.assertEqual(self.first_kill(120, [self.RED] * 60), 140)
+
+
 class StormTests(unittest.TestCase):
     CALM = {"telemetry_valid": True, "compressor_segment_pct": 30.0, "swap_used_gb": 6.0,
             "wired_projected_gb": 0.0, "disk_free_gb": 500.0, "swapins_per_sec": 0.0,

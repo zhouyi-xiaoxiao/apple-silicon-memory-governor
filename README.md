@@ -1,6 +1,6 @@
 # Apple Silicon Memory Governor
 
-A zero-dependency Python 3.9+ tool for Macs that run memory-hungry jobs next to each other. It reads compressor, swap, wired and Metal memory, tells you whether another job fits, and, if you allow it, pauses the largest batch process while memory is short and resumes it afterwards.
+A zero-dependency Python 3.9+ tool for Macs that run memory-hungry jobs next to each other. It reads compressor, swap, wired and Metal memory, tells you whether another job fits, and, if you allow it, pauses the largest batch process while memory is short and resumes it afterwards. If pausing does not help, it terminates a process.
 
 Defaults are derived from the memory of your Mac. See [`docs/THRESHOLDS.md`](docs/THRESHOLDS.md) for the values and the reasons.
 
@@ -162,8 +162,10 @@ Earlier versions of this file also listed readings during and right after infere
 | `GREEN` | none of the below | paused workers are resumed, one at a time, once below the resume lines |
 | `YELLOW` | wired projection or free disk past its line; on smaller Macs also swap past a line while the kernel reports no pressure | advice only: nothing is paused, resuming goes on |
 | `ORANGE_PAUSE` | compressor or swap past the pause line; on smaller Macs also a swap-in storm | after three samples, pause one worker |
-| `RED_KILL` | compressor or swap past the kill line | after three samples, or at once if the compressor is past 94 %, terminate one worker |
+| `RED_KILL` | compressor or swap past the kill line | after three samples, or at once if the compressor is past 94 %, terminate one worker; on smaller Macs swap alone does so only 20 s after the first pause |
 | `BLACKOUT` | telemetry could not be read | nothing new is paused; the time limit on pauses still applies |
+
+On a small Mac the pause and kill lines for swap are close together (12 and 13.55 GB with 16 GB of memory), and a job that grows by 1 GB/s is past both before a pause can work. So the guard pauses first and gives that 20 s (`swap_kill_delay_sec`). If swap is still past the kill line then and the kernel still reports `CRITICAL`, a worker is terminated. The compressor lines do not wait, and neither does swap while free disk space is below `min_disk_free_gb`: then a worker can be terminated a few seconds after the first pause, or before any.
 
 A swap-in storm is 3,500 or more pages per second read back from swap for five samples in a row while the kernel reports `WARN` or `CRITICAL`. It never kills. On Macs of about 83 GB and more it is only reported, so a 128 GB Mac behaves as it did with 0.1.1. The exception is a disk with little room (on a 128 GB Mac, swap in use plus free space below about 78 GB): then the lines are lower and the rules for smaller Macs apply at any size.
 
@@ -171,7 +173,12 @@ A worker is a process of yours that was started with `governed-run`, or that use
 
 ## Safety model
 
-- **Protected processes.** Shells, terminals, ssh, everything under `/Applications` and `/System`, and the names you add are never signalled. This goes by the name and arguments that `ps` shows, so a program that changes its own title is judged by that title. A process for which `ps` gives no answer counts as protected. A process group is signalled as a group only when every member is unprotected; otherwise only the worker itself is.
+- **Protected processes.** These are never signalled, even when one of them is what fills the memory; the guard then picks the next large process:
+  - by name: `zsh`, `bash`, `sh`, `dash`, `ksh`, `csh`, `tcsh`, `fish`, `tmux`, `screen`, `ssh`, `sshd`, `launchd`, `loginwindow`, `windowserver`, `caffeinate`, `claude`, `codex`, `apple-silicon-memory-governor`
+  - by any of these anywhere in the command line: `/applications/`, `/system/`, `/usr/libexec/`, `/usr/sbin/`, `comfyui`, `audio_worker`, `language_server`, `memory-governor`
+  - whatever you add in the config file with `protected_basenames` and `protected_arg_substrings`. The built-in entries cannot be removed there.
+
+  Upper and lower case count as the same. This goes by the name and arguments that `ps` shows, so a program that changes its own title is judged by that title. A process for which `ps` gives no answer counts as protected. A process group is signalled as a group only when every member is unprotected; otherwise only the worker itself is.
 - **Identity checks.** A process is signalled only if its start time still matches the one recorded, including just before `SIGKILL`. A PID that was reused is left alone.
 - **The record is written first.** The pause record is on disk before `SIGSTOP` is sent. If it cannot be written, nothing is stopped.
 - **Pauses end.** Once pressure has been low for three samples, workers are resumed one at a time, 5 s or more apart. No worker stays stopped longer than `max_pause_sec` (180 s) unless pressure is in the kill zone; there it is the first to be terminated. With `--apply`, the guard resumes everything on `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, normal exit, an unhandled error, five failed steps in a row, and at the next start. If a paused worker dies, the rest of its group is still resumed.

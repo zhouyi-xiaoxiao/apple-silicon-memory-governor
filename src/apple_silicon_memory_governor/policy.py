@@ -66,12 +66,18 @@ class GuardController:
     have climbed since the previous pause, so one stabilising pause does not
     cascade through every worker.
 
+    Where ``swap_kill_delay_sec`` is set, the swap kill line counts only that
+    long after a pause was first due, or after the first pause took effect if
+    that is later: on a small Mac a fast climb crosses both swap lines at once.
+    The compressor lines never wait, and neither does a nearly full disk.
+
     A swap-in storm needs ``storm_samples`` consecutive samples. Where
     ``storm_pauses`` is set it counts as pause pressure; it never kills.
     """
 
     orange_streak: int = 0
     red_streak: int = 0
+    seg_red_streak: int = 0
     storm_streak: int = 0
     resume_streak: int = 0
     last_pause_at: float = float("-inf")
@@ -80,6 +86,8 @@ class GuardController:
     post_resume_grace_until: float = float("-inf")
     last_pause_seg: float = 0.0
     last_pause_swap: float = 0.0
+    swap_kill_wait_from: float | None = None  # None: no pause is due
+    paused_since_wait_began: bool = False
     last_seg: float = 0.0
     last_swap: float = 0.0
     resume_grace_sec: float = 5.0
@@ -96,7 +104,8 @@ class GuardController:
         if paused_count is not None:
             self.paused_count = max(0, int(paused_count))
         if not metrics.get("telemetry_valid", False):
-            self.orange_streak = self.red_streak = self.storm_streak = self.resume_streak = 0
+            self.orange_streak = self.red_streak = self.seg_red_streak = 0
+            self.storm_streak = self.resume_streak = 0
             return {"zone": "BLACKOUT", "pause": False, "kill": False, "resume": False,
                     "evict_requested": False, "swap_storm": False}
         zone = evaluate_zone(metrics, cfg)
@@ -105,11 +114,18 @@ class GuardController:
         self.last_seg, self.last_swap = seg, swap
         self.orange_streak = self.orange_streak + 1 if zone in {"ORANGE_PAUSE", "RED_KILL"} else 0
         self.red_streak = self.red_streak + 1 if zone == "RED_KILL" else 0
+        self.seg_red_streak = self.seg_red_streak + 1 if seg >= cfg.kill_seg_pct else 0
+        if self.orange_streak == 0:
+            self._restart_swap_kill_wait()
+        elif self.orange_streak >= 3 and self.swap_kill_wait_from is None:
+            self.swap_kill_wait_from = current
         storm_now = is_storm_sample(metrics, cfg)
         self.storm_streak = self.storm_streak + 1 if storm_now else 0
         storm = self.storm_streak >= cfg.storm_samples
         immediate_red = seg >= cfg.immediate_kill_seg_pct
-        kill = ((immediate_red or self.red_streak >= 3) and
+        red = self.seg_red_streak >= 3 or (
+            self.red_streak >= 3 and not self._swap_kill_must_wait(metrics, cfg, current))
+        kill = ((immediate_red or red) and
                 current - self.last_kill_at >= cfg.kill_cooldown_sec)
         if self.paused_count > 0:
             climbed = (seg >= self.last_pause_seg + cfg.pause_climb_seg_delta or
@@ -138,12 +154,25 @@ class GuardController:
                                     metrics.get("wired_projected_gb", 0) >= cfg.evict_wired_gb),
                 "swap_storm": storm}
 
+    def _restart_swap_kill_wait(self) -> None:
+        self.swap_kill_wait_from, self.paused_since_wait_began = None, False
+
+    def _swap_kill_must_wait(self, metrics: dict[str, Any], cfg: GovernorConfig, now: float) -> bool:
+        """True while a pause still has time to work and the disk has room."""
+        if metrics.get("disk_free_gb", cfg.min_disk_free_gb) < cfg.min_disk_free_gb:
+            return False
+        started = now if self.swap_kill_wait_from is None else self.swap_kill_wait_from
+        return now - started < float(cfg.swap_kill_delay_sec)
+
     def note_pause(self, now: float | None = None, seg: float | None = None,
                    swap: float | None = None) -> None:
         """Record a pause, its pressure level, and start the cascade cooldown."""
         self.last_pause_at = time.monotonic() if now is None else now
         self.last_pause_seg = self.last_seg if seg is None else float(seg)
         self.last_pause_swap = self.last_swap if swap is None else float(swap)
+        # Only the first pause moves the start, or a kill could be put off for ever.
+        if self.swap_kill_wait_from is not None and not self.paused_since_wait_began:
+            self.swap_kill_wait_from, self.paused_since_wait_began = self.last_pause_at, True
 
     def note_kill(self, now: float | None = None) -> None:
         """Record a kill event."""
@@ -154,3 +183,4 @@ class GuardController:
         current = time.monotonic() if now is None else now
         self.last_resume_at = current
         self.post_resume_grace_until = current + self.resume_grace_sec
+        self._restart_swap_kill_wait()  # what goes on again must be given a pause first
