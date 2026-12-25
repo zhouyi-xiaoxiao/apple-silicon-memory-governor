@@ -7,7 +7,7 @@ Makes the governor useful on Macs with less than 128 GB, and makes `--need-gb` m
 ### Upgrading from 0.1.1
 
 - **128 GB Macs:** the guard decides to pause, resume and kill at the same points as before. So do other Macs from 83 GB up. Tests replay samples through a frozen copy of the 0.1.1 rules to hold this. The exception is a disk with little room: when swap in use plus free space is below about 78 GB, the lines are lower and the rules for smaller Macs apply. Which process is picked has changed in the cases listed under Fixed.
-- **Smaller Macs:** the guard now acts. In 0.1.1 it waited for 62 GB of swap, which these machines do not reach. Run it without `--apply` first and look at what it would do.
+- **Macs below about 83 GB:** the guard now acts. In 0.1.1 it waited for 62 GB of swap, which these machines do not reach. Run it without `--apply` first and look at what it would do.
 - **`governed-run` can refuse.** It exits with 75 and does not start the command if there is no room within 30 minutes. 0.1.1 always started it in the end. `--on-timeout run` restores that.
 - **`asmg admit`** answers no for jobs that do not fit, whenever a pause line is reached, and while the kernel reports `CRITICAL`; 0.1.1 answered no only in the kill zone. Its output is now the decision (`admitted`, `reason`, `projected_gb`, ...) instead of the whole telemetry sample; use `asmg status --json` for that.
 - **`asmg selftest`** exits with 1 if a check fails.
